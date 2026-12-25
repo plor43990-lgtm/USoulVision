@@ -19,6 +19,9 @@
 #include <string>
 #include <cstring>
 #include <algorithm>
+#include <vector>
+#include <cmath>
+#include <cstdint>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -50,9 +53,60 @@ static int g_height = 0;
 static bool g_captureStarted = false;
 static bool g_frameReady = false;
 
+// Tracking state
+static bool g_selecting = false;
+static bool g_tracking = false;
+static bool g_trackValid = false;
+
+static int g_selectStartX = 0;
+static int g_selectStartY = 0;
+static int g_selectEndX = 0;
+static int g_selectEndY = 0;
+
+static int g_trackX = 0;
+static int g_trackY = 0;
+static int g_templateW = 0;
+static int g_templateH = 0;
+
+static std::vector<uint8_t> g_template;
+
+static constexpr int SEARCH_RADIUS = 110;
+static constexpr int SEARCH_STEP = 4;
+static constexpr int TEMPLATE_SAMPLE_STEP = 3;
+static constexpr int MAX_TEMPLATE_WIDTH = 240;
+static constexpr int MAX_TEMPLATE_HEIGHT = 300;
+static constexpr double MAX_TRACK_ERROR = 58.0;
+
+struct PreviewRect {
+    int left;
+    int top;
+    int right;
+    int bottom;
+};
+
 static void SetStatus(const wchar_t* text) {
     if (g_status)
         SetWindowTextW(g_status, text);
+}
+
+static void SetTrackingStatus() {
+    if (!g_trackValid) {
+        SetStatus(L"Tracking lost. Move the camera or select the player again.");
+        return;
+    }
+
+    wchar_t text[256]{};
+
+    swprintf_s(
+        text,
+        L"Tracking player | Center: X=%d Y=%d | Template: %dx%d",
+        g_trackX + g_templateW / 2,
+        g_trackY + g_templateH / 2,
+        g_templateW,
+        g_templateH
+    );
+
+    SetStatus(text);
 }
 
 static void ReleasePreview() {
@@ -63,6 +117,19 @@ static void ReleasePreview() {
     g_previewBits = nullptr;
     g_width = 0;
     g_height = 0;
+}
+
+static void ClearTracking() {
+    g_selecting = false;
+    g_tracking = false;
+    g_trackValid = false;
+
+    g_template.clear();
+
+    g_templateW = 0;
+    g_templateH = 0;
+    g_trackX = 0;
+    g_trackY = 0;
 }
 
 static void StopCapture() {
@@ -90,6 +157,7 @@ static void StopCapture() {
     g_captureStarted = false;
     g_frameReady = false;
 
+    ClearTracking();
     ReleasePreview();
 }
 
@@ -177,17 +245,6 @@ static bool StartCapture(HWND hwnd) {
             return false;
         }
 
-        RECT rc{};
-        GetClientRect(hwnd, &rc);
-
-        int w = rc.right - rc.left;
-        int h = rc.bottom - rc.top;
-
-        if (w < 80 || h < 80) {
-            SetStatus(L"Roblox window is too small.");
-            return false;
-        }
-
         auto dxgiDevice = winrt::com_ptr<IDXGIDevice>{};
 
         winrt::check_hresult(
@@ -240,13 +297,12 @@ static bool StartCapture(HWND hwnd) {
             );
 
         g_session = g_framePool.CreateCaptureSession(g_item);
-
         g_session.StartCapture();
 
         g_target = hwnd;
         g_captureStarted = true;
 
-        SetStatus(L"Windows Graphics Capture active - waiting for first frame...");
+        SetStatus(L"Capture active. Drag a rectangle around your Roblox character.");
 
         return true;
     }
@@ -260,7 +316,7 @@ static bool StartCapture(HWND hwnd) {
         return false;
     }
     catch (...) {
-        SetStatus(L"Unexpected error while starting Windows Graphics Capture.");
+        SetStatus(L"Unexpected error while starting capture.");
         StopCapture();
 
         return false;
@@ -268,7 +324,6 @@ static bool StartCapture(HWND hwnd) {
 }
 
 static bool EnsureStagingTexture(
-    ID3D11Texture2D* source,
     D3D11_TEXTURE2D_DESC const& desc
 ) {
     if (g_staging) {
@@ -342,6 +397,256 @@ static bool EnsurePreviewBitmap(int w, int h) {
     return true;
 }
 
+static uint8_t GrayAt(int x, int y) {
+    if (
+        !g_previewBits ||
+        x < 0 || y < 0 ||
+        x >= g_width || y >= g_height
+    ) {
+        return 0;
+    }
+
+    const auto* pixels =
+        static_cast<const uint8_t*>(g_previewBits);
+
+    const size_t index =
+        ((size_t)y * g_width + x) * 4;
+
+    const int b = pixels[index + 0];
+    const int g = pixels[index + 1];
+    const int r = pixels[index + 2];
+
+    return static_cast<uint8_t>(
+        (r * 77 + g * 150 + b * 29) >> 8
+    );
+}
+
+static bool CreateTemplate(int x1, int y1, int x2, int y2) {
+    int left = std::min(x1, x2);
+    int top = std::min(y1, y2);
+    int right = std::max(x1, x2);
+    int bottom = std::max(y1, y2);
+
+    left = std::clamp(left, 0, g_width);
+    top = std::clamp(top, 0, g_height);
+    right = std::clamp(right, 0, g_width);
+    bottom = std::clamp(bottom, 0, g_height);
+
+    int w = right - left;
+    int h = bottom - top;
+
+    if (w < 12 || h < 12) {
+        SetStatus(L"Selection too small. Select the whole character.");
+        return false;
+    }
+
+    if (w > MAX_TEMPLATE_WIDTH || h > MAX_TEMPLATE_HEIGHT) {
+        SetStatus(L"Selection too large. Select a tighter area around the character.");
+        return false;
+    }
+
+    g_template.resize((size_t)w * h);
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            g_template[(size_t)y * w + x] =
+                GrayAt(left + x, top + y);
+        }
+    }
+
+    g_templateW = w;
+    g_templateH = h;
+    g_trackX = left;
+    g_trackY = top;
+
+    g_tracking = true;
+    g_trackValid = true;
+
+    SetTrackingStatus();
+
+    return true;
+}
+
+static void TrackPlayer() {
+    if (
+        !g_tracking ||
+        !g_trackValid ||
+        g_template.empty() ||
+        !g_frameReady
+    ) {
+        return;
+    }
+
+    const int minX = std::max(0, g_trackX - SEARCH_RADIUS);
+    const int minY = std::max(0, g_trackY - SEARCH_RADIUS);
+
+    const int maxX = std::min(
+        g_width - g_templateW,
+        g_trackX + SEARCH_RADIUS
+    );
+
+    const int maxY = std::min(
+        g_height - g_templateH,
+        g_trackY + SEARCH_RADIUS
+    );
+
+    if (maxX < minX || maxY < minY) {
+        g_trackValid = false;
+        SetTrackingStatus();
+        return;
+    }
+
+    double bestScore = 1e9;
+    int bestX = g_trackX;
+    int bestY = g_trackY;
+
+    for (int y = minY; y <= maxY; y += SEARCH_STEP) {
+        for (int x = minX; x <= maxX; x += SEARCH_STEP) {
+            uint64_t difference = 0;
+            uint64_t samples = 0;
+
+            for (
+                int ty = 0;
+                ty < g_templateH;
+                ty += TEMPLATE_SAMPLE_STEP
+            ) {
+                for (
+                    int tx = 0;
+                    tx < g_templateW;
+                    tx += TEMPLATE_SAMPLE_STEP
+                ) {
+                    const uint8_t current =
+                        GrayAt(x + tx, y + ty);
+
+                    const uint8_t original =
+                        g_template[(size_t)ty * g_templateW + tx];
+
+                    difference +=
+                        (uint64_t)std::abs(
+                            (int)current - (int)original
+                        );
+
+                    ++samples;
+                }
+            }
+
+            if (samples == 0)
+                continue;
+
+            const double score =
+                (double)difference / (double)samples;
+
+            if (score < bestScore) {
+                bestScore = score;
+                bestX = x;
+                bestY = y;
+            }
+        }
+    }
+
+    if (bestScore <= MAX_TRACK_ERROR) {
+        g_trackX = bestX;
+        g_trackY = bestY;
+        g_trackValid = true;
+    }
+    else {
+        g_trackValid = false;
+    }
+
+    SetTrackingStatus();
+}
+
+static PreviewRect GetPreviewRect(HWND hwnd) {
+    RECT client{};
+    GetClientRect(hwnd, &client);
+
+    PreviewRect area{
+        18,
+        68,
+        client.right - 18,
+        client.bottom - 18
+    };
+
+    if (g_width <= 0 || g_height <= 0)
+        return area;
+
+    const int boxW = area.right - area.left;
+    const int boxH = area.bottom - area.top;
+
+    const double scale = std::min(
+        (double)boxW / g_width,
+        (double)boxH / g_height
+    );
+
+    const int drawW = (int)(g_width * scale);
+    const int drawH = (int)(g_height * scale);
+
+    const int x = area.left + (boxW - drawW) / 2;
+    const int y = area.top + (boxH - drawH) / 2;
+
+    return {
+        x,
+        y,
+        x + drawW,
+        y + drawH
+    };
+}
+
+static bool ClientToImage(
+    HWND hwnd,
+    int clientX,
+    int clientY,
+    int& imageX,
+    int& imageY
+) {
+    if (!g_frameReady || g_width <= 0 || g_height <= 0)
+        return false;
+
+    const PreviewRect rect = GetPreviewRect(hwnd);
+
+    if (
+        clientX < rect.left ||
+        clientX >= rect.right ||
+        clientY < rect.top ||
+        clientY >= rect.bottom
+    ) {
+        return false;
+    }
+
+    const double scaleX =
+        (double)g_width / (rect.right - rect.left);
+
+    const double scaleY =
+        (double)g_height / (rect.bottom - rect.top);
+
+    imageX = (int)((clientX - rect.left) * scaleX);
+    imageY = (int)((clientY - rect.top) * scaleY);
+
+    imageX = std::clamp(imageX, 0, g_width - 1);
+    imageY = std::clamp(imageY, 0, g_height - 1);
+
+    return true;
+}
+
+static void ImageToClient(
+    HWND hwnd,
+    int imageX,
+    int imageY,
+    int& clientX,
+    int& clientY
+) {
+    const PreviewRect rect = GetPreviewRect(hwnd);
+
+    const double scaleX =
+        (double)(rect.right - rect.left) / g_width;
+
+    const double scaleY =
+        (double)(rect.bottom - rect.top) / g_height;
+
+    clientX = rect.left + (int)(imageX * scaleX);
+    clientY = rect.top + (int)(imageY * scaleY);
+}
+
 static void PollCapture(HWND window) {
     if (!g_captureStarted || !g_framePool) {
         if (!g_target || !IsWindow(g_target)) {
@@ -385,7 +690,7 @@ static void PollCapture(HWND window) {
         texture->GetDesc(&desc);
 
         if (
-            !EnsureStagingTexture(texture.get(), desc) ||
+            !EnsureStagingTexture(desc) ||
             !EnsurePreviewBitmap(
                 (int)desc.Width,
                 (int)desc.Height
@@ -434,7 +739,11 @@ static void PollCapture(HWND window) {
 
         g_frameReady = true;
 
-        SetStatus(L"Live capture active - Windows Graphics Capture.");
+        if (g_tracking && !g_selecting)
+            TrackPlayer();
+
+        if (!g_tracking && !g_selecting)
+            SetStatus(L"Capture active. Drag a rectangle around your character.");
 
         InvalidateRect(window, nullptr, FALSE);
     }
@@ -446,6 +755,85 @@ static void PollCapture(HWND window) {
     }
     catch (...) {
         SetStatus(L"Could not read the captured frame.");
+    }
+}
+
+static void DrawTrackingOverlay(HWND hwnd, HDC hdc) {
+    if (!g_frameReady)
+        return;
+
+    if (g_tracking && g_trackValid) {
+        int x1, y1, x2, y2;
+
+        ImageToClient(hwnd, g_trackX, g_trackY, x1, y1);
+        ImageToClient(
+            hwnd,
+            g_trackX + g_templateW,
+            g_trackY + g_templateH,
+            x2,
+            y2
+        );
+
+        HPEN pen = CreatePen(PS_SOLID, 3, RGB(40, 240, 90));
+        HGDIOBJ oldPen = SelectObject(hdc, pen);
+        HGDIOBJ oldBrush = SelectObject(
+            hdc,
+            GetStockObject(HOLLOW_BRUSH)
+        );
+
+        Rectangle(hdc, x1, y1, x2, y2);
+
+        SelectObject(hdc, oldBrush);
+        SelectObject(hdc, oldPen);
+        DeleteObject(pen);
+
+        int centerX = (x1 + x2) / 2;
+        int centerY = (y1 + y2) / 2;
+
+        HPEN crossPen = CreatePen(PS_SOLID, 2, RGB(255, 220, 40));
+        oldPen = SelectObject(hdc, crossPen);
+
+        MoveToEx(hdc, centerX - 10, centerY, nullptr);
+        LineTo(hdc, centerX + 10, centerY);
+
+        MoveToEx(hdc, centerX, centerY - 10, nullptr);
+        LineTo(hdc, centerX, centerY + 10);
+
+        SelectObject(hdc, oldPen);
+        DeleteObject(crossPen);
+    }
+
+    if (g_selecting) {
+        int x1, y1, x2, y2;
+
+        ImageToClient(
+            hwnd,
+            g_selectStartX,
+            g_selectStartY,
+            x1,
+            y1
+        );
+
+        ImageToClient(
+            hwnd,
+            g_selectEndX,
+            g_selectEndY,
+            x2,
+            y2
+        );
+
+        HPEN pen = CreatePen(PS_DASH, 2, RGB(255, 220, 40));
+        HGDIOBJ oldPen = SelectObject(hdc, pen);
+        HGDIOBJ oldBrush = SelectObject(
+            hdc,
+            GetStockObject(HOLLOW_BRUSH)
+        );
+
+        Rectangle(hdc, x1, y1, x2, y2);
+
+        SelectObject(hdc, oldBrush);
+        SelectObject(hdc, oldPen);
+        DeleteObject(pen);
     }
 }
 
@@ -472,19 +860,7 @@ static void PaintPreview(HWND hwnd, HDC hdc) {
         g_width > 0 &&
         g_height > 0
     ) {
-        int boxW = area.right - area.left;
-        int boxH = area.bottom - area.top;
-
-        double scale = std::min(
-            (double)boxW / g_width,
-            (double)boxH / g_height
-        );
-
-        int drawW = (int)(g_width * scale);
-        int drawH = (int)(g_height * scale);
-
-        int x = area.left + (boxW - drawW) / 2;
-        int y = area.top + (boxH - drawH) / 2;
+        const PreviewRect rect = GetPreviewRect(hwnd);
 
         HDC mem = CreateCompatibleDC(hdc);
 
@@ -495,16 +871,22 @@ static void PaintPreview(HWND hwnd, HDC hdc) {
 
         StretchBlt(
             hdc,
-            x, y,
-            drawW, drawH,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
             mem,
-            0, 0,
-            g_width, g_height,
+            0,
+            0,
+            g_width,
+            g_height,
             SRCCOPY
         );
 
         SelectObject(mem, old);
         DeleteDC(mem);
+
+        DrawTrackingOverlay(hwnd, hdc);
     }
     else {
         SetBkMode(hdc, TRANSPARENT);
@@ -533,7 +915,7 @@ LRESULT CALLBACK WindowProc(
             L"Searching for Roblox...",
             WS_CHILD | WS_VISIBLE,
             18, 18,
-            900, 28,
+            1000, 28,
             hwnd,
             nullptr,
             nullptr,
@@ -558,6 +940,94 @@ LRESULT CALLBACK WindowProc(
 
         return 0;
 
+    case WM_LBUTTONDOWN: {
+        int x = 0;
+        int y = 0;
+
+        if (ClientToImage(
+            hwnd,
+            GET_X_LPARAM(lp),
+            GET_Y_LPARAM(lp),
+            x,
+            y
+        )) {
+            g_selecting = true;
+
+            g_selectStartX = x;
+            g_selectStartY = y;
+            g_selectEndX = x;
+            g_selectEndY = y;
+
+            SetCapture(hwnd);
+            SetStatus(L"Drag around the whole character, then release the mouse.");
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+
+        return 0;
+    }
+
+    case WM_MOUSEMOVE:
+        if (g_selecting) {
+            int x = 0;
+            int y = 0;
+
+            if (ClientToImage(
+                hwnd,
+                GET_X_LPARAM(lp),
+                GET_Y_LPARAM(lp),
+                x,
+                y
+            )) {
+                g_selectEndX = x;
+                g_selectEndY = y;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
+
+        return 0;
+
+    case WM_LBUTTONUP:
+        if (g_selecting) {
+            int x = 0;
+            int y = 0;
+
+            if (ClientToImage(
+                hwnd,
+                GET_X_LPARAM(lp),
+                GET_Y_LPARAM(lp),
+                x,
+                y
+            )) {
+                g_selectEndX = x;
+                g_selectEndY = y;
+            }
+
+            g_selecting = false;
+            ReleaseCapture();
+
+            if (CreateTemplate(
+                g_selectStartX,
+                g_selectStartY,
+                g_selectEndX,
+                g_selectEndY
+            )) {
+                SetStatus(L"Player selected. Tracking started.");
+            }
+
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+
+        return 0;
+
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) {
+            ClearTracking();
+            SetStatus(L"Tracking stopped. Drag around the character to select again.");
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+
+        return 0;
+
     case WM_PAINT: {
         PAINTSTRUCT ps{};
 
@@ -576,7 +1046,6 @@ LRESULT CALLBACK WindowProc(
 
     case WM_DESTROY:
         KillTimer(hwnd, 1);
-
         StopCapture();
 
         if (g_d3dContext) {
@@ -595,7 +1064,6 @@ LRESULT CALLBACK WindowProc(
         catch (...) {}
 
         PostQuitMessage(0);
-
         return 0;
     }
 
@@ -628,7 +1096,7 @@ int WINAPI wWinMain(
 
     wc.lpfnWndProc = WindowProc;
     wc.hInstance = instance;
-    wc.lpszClassName = L"USoulVisionStage2";
+    wc.lpszClassName = L"USoulVisionStage3";
     wc.hCursor = LoadCursorW(
         nullptr,
         MAKEINTRESOURCEW(32512)
@@ -638,8 +1106,8 @@ int WINAPI wWinMain(
     RegisterClassW(&wc);
 
     HWND hwnd = CreateWindowW(
-        L"USoulVisionStage2",
-        L"USoul Vision - Stage 2",
+        L"USoulVisionStage3",
+        L"USoul Vision - Stage 3 Player Tracking",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
