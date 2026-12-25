@@ -25,7 +25,11 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path build | Out-Null
 
-          cl.exe /nologo /std:c++20 /EHsc /O2 main.cpp /link /SUBSYSTEM:WINDOWS d3d11.lib dxgi.lib windowsapp.lib user32.lib gdi32.lib /OUT:build/USoulVision.exe
+          cl.exe /nologo /std:c++20 /EHsc /O2 /W4 main.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib d3d11.lib dxgi.lib windowsapp.lib /OUT:build/USoulVision.exe
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "C++ compilation or linking failed"
+          }
 
           if (!(Test-Path "build/USoulVision.exe")) {
             throw "EXE was not created"
@@ -34,6 +38,7 @@ jobs:
       - name: Upload EXE
         uses: actions/upload-artifact@v4
         with:
-          name: USoulVision-Windows-x64
+          name: USoulVision-Stage3-Windows-x64
           path: build/USoulVision.exe
           if-no-files-found: error
+
