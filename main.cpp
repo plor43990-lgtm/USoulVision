@@ -6,15 +6,17 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
+
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
+
 #include <winrt/base.h>
+#include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 
 #include <string>
-#include <vector>
 #include <cstring>
 #include <algorithm>
 
@@ -208,7 +210,7 @@ static bool StartCapture(HWND hwnd) {
         auto factory =
             winrt::get_activation_factory<
                 WGC::GraphicsCaptureItem,
-                ::ABI::Windows::Graphics::Capture::IGraphicsCaptureItemInterop
+                IGraphicsCaptureItemInterop
             >();
 
         winrt::check_hresult(
@@ -625,7 +627,10 @@ int WINAPI wWinMain(
     wc.lpfnWndProc = WindowProc;
     wc.hInstance = instance;
     wc.lpszClassName = L"USoulVisionStage2";
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hCursor = LoadCursorW(
+        nullptr,
+        MAKEINTRESOURCEW(32512)
+    );
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
 
     RegisterClassW(&wc);
