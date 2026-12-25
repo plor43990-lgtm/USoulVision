@@ -23,6 +23,8 @@
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "windowsapp.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
 
 namespace WGC = winrt::Windows::Graphics::Capture;
 namespace WDX = winrt::Windows::Graphics::DirectX;
