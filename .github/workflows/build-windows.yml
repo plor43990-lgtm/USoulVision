@@ -1,0 +1,32 @@
+
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          cl.exe /nologo /std:c++17 /EHsc /O2 /MT /DUNICODE /D_UNICODE main.cpp /link /SUBSYSTEM:WINDOWS /OUT:build/USoulVision.exe user32.lib gdi32.lib
+          if (!(Test-Path "build/USoulVision.exe")) { throw "EXE was not created" }
+
+      - name: Upload EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: USoulVision-Windows-x64
+          path: build/USoulVision.exe
