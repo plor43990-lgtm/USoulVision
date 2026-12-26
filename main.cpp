@@ -208,7 +208,244 @@ static ULONGLONG g_lastOcrSubmit = 0;
 static constexpr ULONGLONG OCR_SUBMIT_INTERVAL_MS = 1200;
 static constexpr size_t OCR_MAX_FRAME_BYTES = 48u * 1024u * 1024u;
 
+// Parsed HUD values are diagnostic candidates only. Screen position and
+// repeated sightings are retained so later combat logic can verify each role.
+enum class HudSignalKind : int {
+    Hp = 1,
+    Level,
+    Tp,
+    Cooldown,
+    Buff
+};
 
+struct HudSignal {
+    HudSignalKind kind = HudSignalKind::Hp;
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    uint64_t primary = 0;
+    uint64_t secondary = 0;
+    bool hasSecondary = false;
+    int stableFrames = 1;
+    ULONGLONG lastSeen = 0;
+    std::wstring sourceText;
+};
+
+static bool IsAsciiWordChar(wchar_t ch) {
+    return (ch >= L'A' && ch <= L'Z') ||
+        (ch >= L'0' && ch <= L'9');
+}
+
+static std::wstring UpperAscii(std::wstring value) {
+    for (auto& ch : value) {
+        if (ch >= L'a' && ch <= L'z') {
+            ch = static_cast<wchar_t>(ch - L'a' + L'A');
+        }
+    }
+    return value;
+}
+
+static bool HasHudWord(const std::wstring& text, const wchar_t* word) {
+    const std::wstring normalized = UpperAscii(text);
+    const std::wstring needle(word);
+    size_t position = normalized.find(needle);
+
+    while (position != std::wstring::npos) {
+        const size_t end = position + needle.size();
+        const bool leftBoundary = position == 0 ||
+            !IsAsciiWordChar(normalized[position - 1]);
+        const bool rightBoundary = end >= normalized.size() ||
+            !IsAsciiWordChar(normalized[end]);
+
+        if (leftBoundary && rightBoundary) {
+            return true;
+        }
+        position = normalized.find(needle, position + 1);
+    }
+
+    return false;
+}
+
+static std::vector<uint64_t> ExtractHudNumbers(const std::wstring& text) {
+    std::vector<uint64_t> values;
+
+    for (size_t i = 0; i < text.size();) {
+        if (text[i] < L'0' || text[i] > L'9') {
+            ++i;
+            continue;
+        }
+
+        uint64_t value = 0;
+        bool overflow = false;
+
+        while (i < text.size()) {
+            const wchar_t ch = text[i];
+            if (ch >= L'0' && ch <= L'9') {
+                const uint64_t digit = static_cast<uint64_t>(ch - L'0');
+                if (value > (UINT64_MAX - digit) / 10) {
+                    overflow = true;
+                }
+                else if (!overflow) {
+                    value = value * 10 + digit;
+                }
+                ++i;
+                continue;
+            }
+
+            // Ignore conventional thousands separators, but leave decimal
+            // points and other punctuation as token boundaries.
+            if (ch == L',' && i + 1 < text.size() &&
+                text[i + 1] >= L'0' && text[i + 1] <= L'9') {
+                ++i;
+                continue;
+            }
+            break;
+        }
+
+        if (!overflow) {
+            values.push_back(value);
+        }
+    }
+
+    return values;
+}
+
+static std::vector<HudSignal> ParseHudSignals(
+    const std::vector<OcrOverlayLine>& lines,
+    const std::vector<HudSignal>& previous
+) {
+    std::vector<HudSignal> parsed;
+    const ULONGLONG now = GetTickCount64();
+
+    for (const auto& line : lines) {
+        const std::wstring upper = UpperAscii(line.text);
+        HudSignalKind kind{};
+        bool recognized = false;
+
+        if (HasHudWord(upper, L"HP") || upper.find(L"HEALTH") != std::wstring::npos) {
+            kind = HudSignalKind::Hp;
+            recognized = true;
+        }
+        else if (HasHudWord(upper, L"LV") || upper.find(L"LEVEL") != std::wstring::npos) {
+            kind = HudSignalKind::Level;
+            recognized = true;
+        }
+        else if (HasHudWord(upper, L"TP")) {
+            kind = HudSignalKind::Tp;
+            recognized = true;
+        }
+        else if (upper.find(L"COOLDOWN") != std::wstring::npos ||
+            upper.find(L"COOL DOWN") != std::wstring::npos) {
+            kind = HudSignalKind::Cooldown;
+            recognized = true;
+        }
+        else if (HasHudWord(upper, L"BUFF") || HasHudWord(upper, L"BOOST")) {
+            kind = HudSignalKind::Buff;
+            recognized = true;
+        }
+
+        if (!recognized) {
+            continue;
+        }
+
+        const auto numbers = ExtractHudNumbers(line.text);
+        if (numbers.empty() && kind != HudSignalKind::Buff) {
+            continue;
+        }
+
+        HudSignal signal{};
+        signal.kind = kind;
+        signal.left = line.left;
+        signal.top = line.top;
+        signal.right = line.right;
+        signal.bottom = line.bottom;
+        signal.lastSeen = now;
+        signal.sourceText = line.text;
+
+        if (!numbers.empty()) {
+            signal.primary = numbers[0];
+        }
+        if (numbers.size() > 1) {
+            signal.secondary = numbers[1];
+            signal.hasSecondary = true;
+        }
+
+        // Stability means the same kind of signal appeared near the same
+        // screen location in consecutive OCR results; the value may change.
+        for (const auto& old : previous) {
+            if (old.kind != signal.kind || now - old.lastSeen > 5000) {
+                continue;
+            }
+            const int oldCenterX = (old.left + old.right) / 2;
+            const int oldCenterY = (old.top + old.bottom) / 2;
+            const int newCenterX = (signal.left + signal.right) / 2;
+            const int newCenterY = (signal.top + signal.bottom) / 2;
+            if (std::abs(oldCenterX - newCenterX) <= 100 &&
+                std::abs(oldCenterY - newCenterY) <= 45) {
+                signal.stableFrames = std::min(old.stableFrames + 1, 99);
+                break;
+            }
+        }
+
+        parsed.push_back(std::move(signal));
+        if (parsed.size() >= 32) {
+            break;
+        }
+    }
+
+    return parsed;
+}
+
+static const HudSignal* FindHudSignalForLine(
+    const OcrOverlayLine& line,
+    const std::vector<HudSignal>& signals
+) {
+    for (const auto& signal : signals) {
+        if (signal.left == line.left && signal.top == line.top &&
+            signal.right == line.right && signal.bottom == line.bottom) {
+            return &signal;
+        }
+    }
+    return nullptr;
+}
+
+static COLORREF HudSignalColor(HudSignalKind kind) {
+    switch (kind) {
+    case HudSignalKind::Hp: return RGB(255, 105, 105);
+    case HudSignalKind::Level: return RGB(90, 210, 255);
+    case HudSignalKind::Tp: return RGB(210, 145, 255);
+    case HudSignalKind::Cooldown: return RGB(255, 185, 75);
+    case HudSignalKind::Buff: return RGB(100, 235, 145);
+    default: return RGB(255, 190, 40);
+    }
+}
+
+static std::wstring HudSignalLabel(const HudSignal& signal) {
+    const wchar_t* name = L"HUD?";
+    switch (signal.kind) {
+    case HudSignalKind::Hp: name = L"HP CANDIDATE"; break;
+    case HudSignalKind::Level: name = L"LEVEL"; break;
+    case HudSignalKind::Tp: name = L"TP"; break;
+    case HudSignalKind::Cooldown: name = L"COOLDOWN"; break;
+    case HudSignalKind::Buff: name = L"BUFF TEXT"; break;
+    }
+
+    std::wstring label(name);
+    if (signal.kind != HudSignalKind::Buff) {
+        label += L" ";
+        label += std::to_wstring(signal.primary);
+        if (signal.hasSecondary) {
+            label += L"/";
+            label += std::to_wstring(signal.secondary);
+        }
+    }
+    label += signal.stableFrames >= 2 ? L" [repeat]" : L" [new]";
+    return label;
+}
+
+
+static std::vector<HudSignal> g_hudSignals;
 
 struct PreviewRect {
     int left;
@@ -430,6 +667,7 @@ static void OcrWorker() {
 
                 {
                     std::lock_guard<std::mutex> lock(g_ocrResultsMutex);
+                    g_hudSignals = ParseHudSignals(lines, g_hudSignals);
                     g_ocrLines = std::move(lines);
                     g_ocrLastResult = GetTickCount64();
                     g_ocrLastMs = elapsed;
@@ -2189,6 +2427,7 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
     }
 
     std::vector<OcrOverlayLine> lines;
+    std::vector<HudSignal> signals;
     ULONGLONG lastResult = 0;
     DWORD lastMs = 0;
     int imageWidth = 0;
@@ -2197,14 +2436,35 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
     {
         std::lock_guard<std::mutex> lock(g_ocrResultsMutex);
         lines = g_ocrLines;
+        signals = g_hudSignals;
         lastResult = g_ocrLastResult;
         lastMs = g_ocrLastMs;
         imageWidth = g_ocrImageWidth;
         imageHeight = g_ocrImageHeight;
     }
 
+    size_t hpCount = 0;
+    size_t stableHpCount = 0;
+    size_t levelCount = 0;
+    size_t tpCount = 0;
+    size_t cooldownCount = 0;
+    size_t buffCount = 0;
+
+    for (const auto& signal : signals) {
+        switch (signal.kind) {
+        case HudSignalKind::Hp:
+            ++hpCount;
+            if (signal.stableFrames >= 2) ++stableHpCount;
+            break;
+        case HudSignalKind::Level: ++levelCount; break;
+        case HudSignalKind::Tp: ++tpCount; break;
+        case HudSignalKind::Cooldown: ++cooldownCount; break;
+        case HudSignalKind::Buff: ++buffCount; break;
+        }
+    }
+
     const PreviewRect preview = GetPreviewRect(hwnd);
-    wchar_t info[180]{};
+    wchar_t info[260]{};
 
     if (g_ocrFailed.load() && !g_ocrReady.load()) {
         wcscpy_s(info, L"WINDOW OCR: unavailable (install a Windows OCR language)");
@@ -2220,8 +2480,14 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
             (GetTickCount64() - lastResult) / 1000;
         swprintf_s(
             info,
-            L"WINDOW OCR: %zu lines | %lu ms | %llu s old",
+            L"OCR %zu lines | HP %zu (%zu repeat) | LV %zu | TP %zu | CD %zu | BUFF %zu | %lu ms | %llu s",
             lines.size(),
+            hpCount,
+            stableHpCount,
+            levelCount,
+            tpCount,
+            cooldownCount,
+            buffCount,
             static_cast<unsigned long>(lastMs),
             static_cast<unsigned long long>(ageSeconds)
         );
@@ -2246,34 +2512,48 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         return;
     }
 
-    HPEN pen = CreatePen(PS_DOT, 1, RGB(255, 190, 40));
-    HGDIOBJ oldPen = SelectObject(hdc, pen);
-    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
     const int labelMode = SetBkMode(hdc, TRANSPARENT);
-    const COLORREF labelColor = SetTextColor(hdc, RGB(255, 225, 130));
+    const COLORREF originalTextColor = GetTextColor(hdc);
 
     for (const auto& line : lines) {
         int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
         ImageToClient(hwnd, line.left, line.top, x1, y1);
         ImageToClient(hwnd, line.right, line.bottom, x2, y2);
 
+        const HudSignal* signal = FindHudSignalForLine(line, signals);
+        const COLORREF color = signal
+            ? HudSignalColor(signal->kind)
+            : RGB(255, 190, 40);
+
+        HPEN pen = CreatePen(PS_DOT, signal ? 2 : 1, color);
+        HGDIOBJ oldPen = SelectObject(hdc, pen);
+        HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
         Rectangle(hdc, x1, y1, x2, y2);
+        SelectObject(hdc, oldBrush);
+        SelectObject(hdc, oldPen);
+        DeleteObject(pen);
 
         const int labelY = y1 > preview.top + 22 ? y1 - 17 : y2 + 1;
+        SetTextColor(hdc, color);
+
+        std::wstring displayText;
+        if (signal) {
+            displayText = HudSignalLabel(*signal);
+            displayText += L" | ";
+        }
+        displayText += line.text;
+
         TextOutW(
             hdc,
             x1,
             labelY,
-            line.text.c_str(),
-            static_cast<int>(line.text.size())
+            displayText.c_str(),
+            static_cast<int>(displayText.size())
         );
     }
 
-    SetTextColor(hdc, labelColor);
+    SetTextColor(hdc, originalTextColor);
     SetBkMode(hdc, labelMode);
-    SelectObject(hdc, oldBrush);
-    SelectObject(hdc, oldPen);
-    DeleteObject(pen);
 }
 
 static void PollCapture(HWND window) {
