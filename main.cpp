@@ -714,21 +714,33 @@ static void ScanPlayerCandidate() {
     g_lastPlayerScan = GetTickCount64();
 
     if (!g_tracking) {
+        int yellow = 0;
+        int blue = 0;
+        int green = 0;
+
+        for (const auto& box : g_landmarks) {
+            if (box.kind == 1) ++yellow;
+            else if (box.kind == 2) ++blue;
+            else if (box.kind == 3) ++green;
+        }
+
         wchar_t status[256]{};
 
         if (g_playerCandidate.valid && g_playerCandidateStableFrames >= 2) {
             swprintf_s(
                 status,
-                L"Player candidate (heuristic) | score %.2f | stable %d | scan %lu ms | F2: toggle",
+                L"Player candidate? %.2f | stable %d | Y:%d B:%d G:%d | %lu ms",
                 g_playerCandidate.score,
                 g_playerCandidateStableFrames,
+                yellow, blue, green,
                 static_cast<unsigned long>(g_playerScanMs)
             );
         }
         else {
             swprintf_s(
                 status,
-                L"Searching player region | candidate not confirmed | scan %lu ms | F2: toggle",
+                L"Searching player region | Y:%d B:%d G:%d | %lu ms | F1/F2 overlays",
+                yellow, blue, green,
                 static_cast<unsigned long>(g_playerScanMs)
             );
         }
@@ -1092,15 +1104,6 @@ static void ScanSceneLandmarks() {
     g_sceneScanMs = static_cast<DWORD>(GetTickCount64() - started);
     g_lastSceneScan = GetTickCount64();
 
-    if (!g_tracking) {
-        wchar_t status[256]{};
-        swprintf_s(
-            status,
-            L"Auto scene scan | yellow: %d | blue: %d | green: %d | %lu ms | F1: boxes",
-            kept[1], kept[2], kept[3], static_cast<unsigned long>(g_sceneScanMs)
-        );
-        SetStatus(status);
-    }
 }
 
 static PreviewRect GetPreviewRect(HWND hwnd) {
@@ -1317,12 +1320,6 @@ static void PollCapture(HWND window) {
 
         if (g_tracking && !g_selecting) {
             TrackPlayer();
-        }
-
-        if (!g_tracking && !g_selecting) {
-            SetStatus(
-                L"Automatic scene scan active. F1: landmarks, F2: player candidate, drag: optional manual tracker."
-            );
         }
 
         InvalidateRect(window, nullptr, FALSE);
