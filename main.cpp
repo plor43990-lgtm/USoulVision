@@ -1253,6 +1253,9 @@ static void CharacterDetectorLoop() {
         catch (...) {
             std::lock_guard<std::mutex> lock(g_characterResultsMutex);
             g_detectorFailed = true;
+            g_targetCandidateValid = false;
+            g_targetCandidateStableFrames = 0;
+            g_targetCandidateScore = 0.0f;
         }
     }
 }
@@ -1383,6 +1386,10 @@ static void StopCharacterDetector() {
     {
         std::lock_guard<std::mutex> lock(g_characterResultsMutex);
         g_characterDetections.clear();
+        g_targetCandidate = {};
+        g_targetCandidateValid = false;
+        g_targetCandidateStableFrames = 0;
+        g_targetCandidateScore = 0.0f;
     }
 
     g_detectorReady = false;
