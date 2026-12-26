@@ -193,6 +193,56 @@ static int MouseY(LPARAM value) noexcept {
     );
 }
 
+// Game input primitives for the combat controller.
+// Inputs are only sent while the captured Roblox window is foreground.
+static bool IsRobloxForeground() {
+    return g_target && IsWindow(g_target) && GetForegroundWindow() == g_target;
+}
+
+static bool SendMouseClick(WORD buttonDown, WORD buttonUp) {
+    if (!IsRobloxForeground()) return false;
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_MOUSE;
+    inputs[0].mi.dwFlags = buttonDown;
+    inputs[1].type = INPUT_MOUSE;
+    inputs[1].mi.dwFlags = buttonUp;
+    return SendInput(2, inputs, sizeof(INPUT)) == 2;
+}
+
+static bool SendGameKeyTap(WORD virtualKey) {
+    if (!IsRobloxForeground() || virtualKey == 0) return false;
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = virtualKey;
+    inputs[1].type = INPUT_KEYBOARD;
+    inputs[1].ki.wVk = virtualKey;
+    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    return SendInput(2, inputs, sizeof(INPUT)) == 2;
+}
+
+static ULONGLONG g_lastWeaponAttack = 0;
+static constexpr ULONGLONG WEAPON_ATTACK_INTERVAL_MS = 280;
+
+// Basic weapon attack: left-click at a bounded rate, never a held mouse button.
+static bool TryWeaponAttack() {
+    const ULONGLONG now = GetTickCount64();
+    if (now - g_lastWeaponAttack < WEAPON_ATTACK_INTERVAL_MS) return false;
+    if (!SendMouseClick(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)) return false;
+    g_lastWeaponAttack = now;
+    return true;
+}
+
+// Skill and food actions use the game's configured hotbar/keybinds.
+// The caller must supply the actual key read from the game's Keybinds menu;
+// no guessed skill/food keys are hard-coded here.
+static bool TryUseSkillKey(WORD configuredKey) {
+    return SendGameKeyTap(configuredKey);
+}
+
+static bool TryUseFoodKey(WORD configuredKey) {
+    return SendGameKeyTap(configuredKey);
+}
+
 static void SetStatus(const wchar_t* text) {
     if (g_status) {
         SetWindowTextW(g_status, text);
