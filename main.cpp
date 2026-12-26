@@ -220,7 +220,12 @@ enum class HudSignalKind : int {
     Consumable,
     Loadout,
     ItemSet,
-    ArmorSet
+    ArmorSet,
+    LoadoutSlot,
+    WeaponSlot,
+    ArmorSlot,
+    Equipped,
+    EmptySlot
 };
 
 struct HudSignal {
@@ -274,6 +279,19 @@ static bool HasHudWord(const std::wstring& text, const wchar_t* word) {
 
 static bool HasHudPhrase(const std::wstring& text, const wchar_t* phrase) {
     return UpperAscii(text).find(phrase) != std::wstring::npos;
+}
+
+static bool HasHudWordOrPlural(const std::wstring& text, const wchar_t* word) {
+    if (HasHudWord(text, word)) return true;
+    std::wstring plural(word);
+    plural += L"S";
+    return HasHudWord(text, plural.c_str());
+}
+
+static bool HasNumberedHudLabel(const std::wstring& text, const wchar_t* label, uint64_t maxValue) {
+    if (!HasHudWord(text, label)) return false;
+    const auto numbers = ExtractHudNumbers(text);
+    return !numbers.empty() && numbers.front() >= 1 && numbers.front() <= maxValue;
 }
 
 static bool IsKnownConsumableName(const std::wstring& text) {
@@ -384,7 +402,7 @@ static std::vector<HudSignal> ParseHudSignals(
             kind = HudSignalKind::Consumable;
             recognized = true;
         }
-        else if (HasHudWord(upper, L"LOADOUT")) {
+        else if (HasHudWordOrPlural(upper, L"LOADOUT")) {
             kind = HudSignalKind::Loadout;
             recognized = true;
         }
@@ -395,6 +413,27 @@ static std::vector<HudSignal> ParseHudSignals(
         else if (HasHudPhrase(upper, L"ARMOR SET") ||
             HasHudPhrase(upper, L"ARMOUR SET")) {
             kind = HudSignalKind::ArmorSet;
+            recognized = true;
+        }
+        else if (HasNumberedHudLabel(upper, L"SET", 5) ||
+            HasNumberedHudLabel(upper, L"SLOT", 5)) {
+            kind = HudSignalKind::LoadoutSlot;
+            recognized = true;
+        }
+        else if (HasHudWord(upper, L"WEAPON")) {
+            kind = HudSignalKind::WeaponSlot;
+            recognized = true;
+        }
+        else if (HasHudWord(upper, L"ARMOR") || HasHudWord(upper, L"ARMOUR")) {
+            kind = HudSignalKind::ArmorSlot;
+            recognized = true;
+        }
+        else if (HasHudWord(upper, L"EQUIPPED") || HasHudWord(upper, L"ACTIVE")) {
+            kind = HudSignalKind::Equipped;
+            recognized = true;
+        }
+        else if (HasHudWord(upper, L"EMPTY")) {
+            kind = HudSignalKind::EmptySlot;
             recognized = true;
         }
 
@@ -408,7 +447,12 @@ static std::vector<HudSignal> ParseHudSignals(
             kind != HudSignalKind::Consumable &&
             kind != HudSignalKind::Loadout &&
             kind != HudSignalKind::ItemSet &&
-            kind != HudSignalKind::ArmorSet) {
+            kind != HudSignalKind::ArmorSet &&
+            kind != HudSignalKind::LoadoutSlot &&
+            kind != HudSignalKind::WeaponSlot &&
+            kind != HudSignalKind::ArmorSlot &&
+            kind != HudSignalKind::Equipped &&
+            kind != HudSignalKind::EmptySlot) {
             continue;
         }
 
@@ -479,6 +523,11 @@ static COLORREF HudSignalColor(HudSignalKind kind) {
     case HudSignalKind::Loadout: return RGB(190, 160, 255);
     case HudSignalKind::ItemSet: return RGB(150, 190, 255);
     case HudSignalKind::ArmorSet: return RGB(255, 170, 110);
+    case HudSignalKind::LoadoutSlot: return RGB(180, 145, 255);
+    case HudSignalKind::WeaponSlot: return RGB(110, 190, 255);
+    case HudSignalKind::ArmorSlot: return RGB(255, 175, 115);
+    case HudSignalKind::Equipped: return RGB(110, 240, 140);
+    case HudSignalKind::EmptySlot: return RGB(170, 170, 170);
     default: return RGB(255, 190, 40);
     }
 }
@@ -495,10 +544,23 @@ static std::wstring HudSignalLabel(const HudSignal& signal) {
     case HudSignalKind::Loadout: name = L"LOADOUT MENU"; break;
     case HudSignalKind::ItemSet: name = L"ITEM SET"; break;
     case HudSignalKind::ArmorSet: name = L"ARMOR SET"; break;
+    case HudSignalKind::LoadoutSlot: name = L"LOADOUT SLOT"; break;
+    case HudSignalKind::WeaponSlot: name = L"WEAPON"; break;
+    case HudSignalKind::ArmorSlot: name = L"ARMOR"; break;
+    case HudSignalKind::Equipped: name = L"EQUIPPED"; break;
+    case HudSignalKind::EmptySlot: name = L"EMPTY SLOT"; break;
     }
 
     std::wstring label(name);
-    if (signal.kind != HudSignalKind::Buff) {
+    const bool hasNumericValue =
+        signal.kind == HudSignalKind::Hp ||
+        signal.kind == HudSignalKind::Level ||
+        signal.kind == HudSignalKind::Tp ||
+        signal.kind == HudSignalKind::Cooldown ||
+        signal.kind == HudSignalKind::LoadoutSlot ||
+        signal.kind == HudSignalKind::ItemSet ||
+        signal.kind == HudSignalKind::ArmorSet;
+    if (hasNumericValue) {
         label += L" ";
         label += std::to_wstring(signal.primary);
         if (signal.hasSecondary) {
@@ -2518,6 +2580,11 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
     size_t loadoutCount = 0;
     size_t itemSetCount = 0;
     size_t armorSetCount = 0;
+    size_t loadoutSlotCount = 0;
+    size_t weaponSlotCount = 0;
+    size_t armorSlotCount = 0;
+    size_t equippedCount = 0;
+    size_t emptySlotCount = 0;
 
     for (const auto& signal : signals) {
         switch (signal.kind) {
@@ -2533,6 +2600,11 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         case HudSignalKind::Loadout: ++loadoutCount; break;
         case HudSignalKind::ItemSet: ++itemSetCount; break;
         case HudSignalKind::ArmorSet: ++armorSetCount; break;
+        case HudSignalKind::LoadoutSlot: ++loadoutSlotCount; break;
+        case HudSignalKind::WeaponSlot: ++weaponSlotCount; break;
+        case HudSignalKind::ArmorSlot: ++armorSlotCount; break;
+        case HudSignalKind::Equipped: ++equippedCount; break;
+        case HudSignalKind::EmptySlot: ++emptySlotCount; break;
         }
     }
 
@@ -2553,7 +2625,7 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
             (GetTickCount64() - lastResult) / 1000;
         swprintf_s(
             info,
-            L"OCR %zu lines | HP %zu (%zu repeat) | LV %zu | TP %zu | CD %zu | BUFF %zu | FOOD %zu | LOADOUT %zu | ITEM %zu | ARMOR %zu | %lu ms | %llu s",
+            L"OCR %zu | HP %zu/%zu | LV %zu TP %zu CD %zu BUFF %zu FOOD %zu | LOADOUT %zu SLOTS %zu | W %zu A %zu EQ %zu EMPTY %zu | %lu ms | %llu s",
             lines.size(),
             hpCount,
             stableHpCount,
@@ -2563,8 +2635,11 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
             buffCount,
             consumableCount,
             loadoutCount,
-            itemSetCount,
-            armorSetCount,
+            loadoutSlotCount,
+            weaponSlotCount,
+            armorSlotCount,
+            equippedCount,
+            emptySlotCount,
             static_cast<unsigned long>(lastMs),
             static_cast<unsigned long long>(ageSeconds)
         );
