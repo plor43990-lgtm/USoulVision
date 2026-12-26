@@ -161,6 +161,14 @@ static ULONGLONG g_lastDetectorStatus = 0;
 static bool g_detectorFailed = false;
 
 
+// A candidate must persist across multiple fresh inference results before it
+// is shown as stable. This is still not proof of boss identity.
+static CharacterDetection g_targetCandidate{};
+static bool g_targetCandidateValid = false;
+static int g_targetCandidateStableFrames = 0;
+static float g_targetCandidateScore = 0.0f;
+
+
 struct PreviewRect {
     int left;
     int top;
@@ -1137,6 +1145,59 @@ static std::vector<CharacterDetection> RunCharacterDetector(
     return detections;
 }
 
+// Called while g_characterResultsMutex is held, once per new inference result.
+static void UpdateTargetCandidateLocked(const std::vector<CharacterDetection>& detections) {
+    const double frameDiagonal = std::hypot(
+        static_cast<double>(g_detectorQueuedWidth),
+        static_cast<double>(g_detectorQueuedHeight));
+    if (frameDiagonal <= 1.0) {
+        g_targetCandidateValid = false;
+        g_targetCandidateStableFrames = 0;
+        return;
+    }
+
+    const double centerX = g_detectorQueuedWidth * 0.5;
+    const double centerY = g_detectorQueuedHeight * 0.5;
+    double bestScore = -1.0;
+    const CharacterDetection* best = nullptr;
+
+    for (const auto& box : detections) {
+        if (box.likelyLocalPlayer || box.right <= box.left || box.bottom <= box.top)
+            continue;
+        const double x = (box.left + box.right) * 0.5;
+        const double y = (box.top + box.bottom) * 0.5;
+        const double distance = std::hypot(x - centerX, y - centerY);
+        const double centerScore = std::clamp(1.0 - distance / frameDiagonal, 0.0, 1.0);
+        const double score = 0.75 * centerScore + 0.25 * box.confidence;
+        if (score > bestScore) {
+            bestScore = score;
+            best = &box;
+        }
+    }
+
+    if (!best) {
+        g_targetCandidateValid = false;
+        g_targetCandidateStableFrames = 0;
+        g_targetCandidateScore = 0.0f;
+        return;
+    }
+
+    const double newX = (best->left + best->right) * 0.5;
+    const double newY = (best->top + best->bottom) * 0.5;
+    const double oldX = (g_targetCandidate.left + g_targetCandidate.right) * 0.5;
+    const double oldY = (g_targetCandidate.top + g_targetCandidate.bottom) * 0.5;
+    const double associationLimit = frameDiagonal * 0.14;
+    const bool sameTrack = g_targetCandidateValid &&
+        std::hypot(newX - oldX, newY - oldY) <= associationLimit;
+
+    g_targetCandidate = *best;
+    g_targetCandidateValid = true;
+    g_targetCandidateStableFrames = sameTrack
+        ? std::min(g_targetCandidateStableFrames + 1, 999)
+        : 1;
+    g_targetCandidateScore = static_cast<float>(bestScore);
+}
+
 static void CharacterDetectorLoop() {
     uint64_t lastProcessedSequence = 0;
 
@@ -1184,6 +1245,7 @@ static void CharacterDetectorLoop() {
             {
                 std::lock_guard<std::mutex> lock(g_characterResultsMutex);
                 g_characterDetections = std::move(result);
+                UpdateTargetCandidateLocked(g_characterDetections);
                 g_detectorInferenceMs = elapsed;
                 g_detectorFailed = false;
             }
@@ -2138,40 +2200,14 @@ static void DrawPlayerCandidateOverlay(HWND hwnd, HDC hdc) {
 // Stage 5: choose a visual target candidate from non-player character detections.
 // This is intentionally diagnostic-only: the detector class is generic and does
 // not prove that a detected rig is a boss. No input is sent from this code.
-static bool SelectTargetCandidate(CharacterDetection& selected, float& score) {
-    std::vector<CharacterDetection> detections;
-    {
-        std::lock_guard<std::mutex> lock(g_characterResultsMutex);
-        detections = g_characterDetections;
-    }
-
-    if (g_width <= 0 || g_height <= 0) return false;
-
-    const double centerX = g_width * 0.5;
-    const double centerY = g_height * 0.5;
-    const double maxDistance = std::hypot(centerX, centerY);
-    double bestScore = -1.0;
-    bool found = false;
-
-    for (const auto& box : detections) {
-        if (box.likelyLocalPlayer || box.right <= box.left || box.bottom <= box.top)
-            continue;
-
-        const double boxX = (box.left + box.right) * 0.5;
-        const double boxY = (box.top + box.bottom) * 0.5;
-        const double distance = std::hypot(boxX - centerX, boxY - centerY);
-        const double centerScore = std::clamp(1.0 - distance / maxDistance, 0.0, 1.0);
-        const double candidateScore = 0.75 * centerScore + 0.25 * box.confidence;
-
-        if (candidateScore > bestScore) {
-            bestScore = candidateScore;
-            selected = box;
-            found = true;
-        }
-    }
-
-    score = found ? static_cast<float>(bestScore) : 0.0f;
-    return found;
+static bool SelectTargetCandidate(CharacterDetection& selected, float& score, int& stableFrames) {
+    std::lock_guard<std::mutex> lock(g_characterResultsMutex);
+    if (!g_targetCandidateValid || g_targetCandidateStableFrames < 3)
+        return false;
+    selected = g_targetCandidate;
+    score = g_targetCandidateScore;
+    stableFrames = g_targetCandidateStableFrames;
+    return true;
 }
 
 static void DrawCharacterDetections(HWND hwnd, HDC hdc) {
@@ -2232,7 +2268,8 @@ static void DrawCharacterDetections(HWND hwnd, HDC hdc) {
 
     CharacterDetection target{};
     float targetScore = 0.0f;
-    if (SelectTargetCandidate(target, targetScore)) {
+    int stableFrames = 0;
+    if (SelectTargetCandidate(target, targetScore, stableFrames)) {
         int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
         ImageToClient(hwnd, target.left, target.top, x1, y1);
         ImageToClient(hwnd, target.right, target.bottom, x2, y2);
@@ -2246,7 +2283,7 @@ static void DrawCharacterDetections(HWND hwnd, HDC hdc) {
         DeleteObject(targetPen);
 
         wchar_t targetLabel[128]{};
-        swprintf_s(targetLabel, L"TARGET CANDIDATE? %.2f - NOT BOSS VERIFIED", targetScore);
+        swprintf_s(targetLabel, L"STABLE CANDIDATE %.2f | %d frames | NOT BOSS VERIFIED", targetScore, stableFrames);
         const int oldMode = SetBkMode(hdc, TRANSPARENT);
         const COLORREF oldColor = SetTextColor(hdc, RGB(255, 110, 235));
         TextOutW(hdc, x1 + 2, std::max(0, y1 - 36), targetLabel,
