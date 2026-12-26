@@ -61,6 +61,13 @@ jobs:
 
           Get-ChildItem "$ortRoot/bin/*.dll" | Copy-Item -Destination "build" -Force
 
+          $licenseUrl = "https://raw.githubusercontent.com/rolpon-cpp/roblox-yolo-detector/main/LICENSE"
+          Invoke-WebRequest -Uri $licenseUrl -OutFile "build/ROBLOX-YOLO-LICENSE.txt"
+
+          if ((Get-Item "build/ROBLOX-YOLO-LICENSE.txt").Length -lt 30000) {
+            throw "Upstream AGPL-3.0 license file was not downloaded correctly"
+          }
+
           @"
           Roblox character detection model:
           - Project: https://github.com/rolpon-cpp/roblox-yolo-detector
@@ -92,7 +99,8 @@ jobs:
           $files = @(
             "build/USoulVision.exe",
             "build/rblx-yolo-cheetah.onnx",
-            "build/THIRD_PARTY_NOTICES.txt"
+            "build/THIRD_PARTY_NOTICES.txt",
+            "build/ROBLOX-YOLO-LICENSE.txt"
           )
           $files += Get-ChildItem "build/onnxruntime*.dll" | ForEach-Object { $_.FullName }
 
