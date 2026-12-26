@@ -16,6 +16,9 @@
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include <winrt/Windows.Graphics.Imaging.h>
+#include <winrt/Windows.Media.Ocr.h>
+#include <winrt/Windows.Storage.Streams.h>
 
 #include <string>
 #include <cstring>
@@ -168,6 +171,42 @@ static bool g_targetCandidateValid = false;
 static int g_targetCandidateStableFrames = 0;
 static float g_targetCandidateScore = 0.0f;
 
+// Windows built-in OCR diagnostics. This reads visible UI text from captured
+// frames so later combat logic can use verified HP, cooldown and buff signals.
+namespace WOCR = winrt::Windows::Media::Ocr;
+namespace WGI = winrt::Windows::Graphics::Imaging;
+namespace WSS = winrt::Windows::Storage::Streams;
+
+struct OcrOverlayLine {
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    std::wstring text;
+};
+
+static std::mutex g_ocrQueueMutex;
+static std::condition_variable g_ocrCv;
+static std::vector<uint8_t> g_ocrQueuedPixels;
+static int g_ocrQueuedWidth = 0;
+static int g_ocrQueuedHeight = 0;
+
+static std::mutex g_ocrResultsMutex;
+static std::vector<OcrOverlayLine> g_ocrLines;
+static ULONGLONG g_ocrLastResult = 0;
+static DWORD g_ocrLastMs = 0;
+static int g_ocrImageWidth = 0;
+static int g_ocrImageHeight = 0;
+
+static std::atomic<bool> g_ocrStop{ false };
+static std::atomic<bool> g_ocrReady{ false };
+static std::atomic<bool> g_ocrFailed{ false };
+static std::thread g_ocrThread;
+static ULONGLONG g_lastOcrSubmit = 0;
+static constexpr ULONGLONG OCR_SUBMIT_INTERVAL_MS = 1200;
+static constexpr size_t OCR_MAX_FRAME_BYTES = 48u * 1024u * 1024u;
+
+
 
 struct PreviewRect {
     int left;
@@ -241,6 +280,198 @@ static bool TryUseSkillKey(WORD configuredKey) {
 
 static bool TryUseFoodKey(WORD configuredKey) {
     return SendGameKeyTap(configuredKey);
+}
+
+
+static void OcrWorker() {
+    bool apartmentInitialized = false;
+
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        apartmentInitialized = true;
+
+        auto engine = WOCR::OcrEngine::TryCreateFromUserProfileLanguages();
+        if (!engine) {
+            g_ocrFailed.store(true);
+            if (apartmentInitialized) {
+                winrt::uninit_apartment();
+            }
+            return;
+        }
+
+        g_ocrReady.store(true);
+
+        while (!g_ocrStop.load()) {
+            std::vector<uint8_t> pixels;
+            int width = 0;
+            int height = 0;
+
+            {
+                std::unique_lock<std::mutex> lock(g_ocrQueueMutex);
+                g_ocrCv.wait(lock, [] {
+                    return g_ocrStop.load() || !g_ocrQueuedPixels.empty();
+                });
+
+                if (g_ocrStop.load()) {
+                    break;
+                }
+
+                pixels.swap(g_ocrQueuedPixels);
+                width = g_ocrQueuedWidth;
+                height = g_ocrQueuedHeight;
+            }
+
+            if (width < 32 || height < 32 ||
+                pixels.size() != static_cast<size_t>(width) *
+                    static_cast<size_t>(height) * 4) {
+                continue;
+            }
+
+            try {
+                const ULONGLONG started = GetTickCount64();
+
+                WSS::DataWriter writer;
+                writer.WriteBytes(
+                    winrt::array_view<uint8_t const>(
+                        pixels.data(),
+                        pixels.data() + pixels.size()
+                    )
+                );
+
+                auto buffer = writer.DetachBuffer();
+                auto bitmap = WGI::SoftwareBitmap::CreateCopyFromBuffer(
+                    buffer,
+                    WGI::BitmapPixelFormat::Bgra8,
+                    static_cast<INT32>(width),
+                    static_cast<INT32>(height),
+                    WGI::BitmapAlphaMode::Ignore
+                );
+
+                auto result = engine.RecognizeAsync(bitmap).get();
+
+                std::vector<OcrOverlayLine> lines;
+                lines.reserve(result.Lines().Size());
+
+                for (const auto& line : result.Lines()) {
+                    const auto bounds = line.BoundingRect();
+                    const auto text = line.Text();
+
+                    if (text.empty()) {
+                        continue;
+                    }
+
+                    OcrOverlayLine item{};
+                    item.left = std::clamp(
+                        static_cast<int>(std::floor(bounds.X)), 0, width - 1);
+                    item.top = std::clamp(
+                        static_cast<int>(std::floor(bounds.Y)), 0, height - 1);
+                    item.right = std::clamp(
+                        static_cast<int>(std::ceil(bounds.X + bounds.Width)), 0, width);
+                    item.bottom = std::clamp(
+                        static_cast<int>(std::ceil(bounds.Y + bounds.Height)), 0, height);
+                    item.text.assign(text.c_str());
+
+                    if (item.text.size() > 160) {
+                        item.text.resize(160);
+                    }
+
+                    if (item.right > item.left && item.bottom > item.top) {
+                        lines.push_back(std::move(item));
+                    }
+
+                    if (lines.size() >= 64) {
+                        break;
+                    }
+                }
+
+                const DWORD elapsed = static_cast<DWORD>(
+                    GetTickCount64() - started);
+
+                {
+                    std::lock_guard<std::mutex> lock(g_ocrResultsMutex);
+                    g_ocrLines = std::move(lines);
+                    g_ocrLastResult = GetTickCount64();
+                    g_ocrLastMs = elapsed;
+                    g_ocrImageWidth = width;
+                    g_ocrImageHeight = height;
+                }
+
+                g_ocrFailed.store(false);
+            }
+            catch (...) {
+                // Keep the worker alive: a single unreadable frame should not
+                // permanently disable OCR or affect the capture thread.
+                g_ocrFailed.store(true);
+            }
+        }
+    }
+    catch (...) {
+        g_ocrFailed.store(true);
+    }
+
+    g_ocrReady.store(false);
+
+    if (apartmentInitialized) {
+        try {
+            winrt::uninit_apartment();
+        }
+        catch (...) {
+        }
+    }
+}
+
+static void StartOcrWorker() {
+    g_ocrStop.store(false);
+    g_ocrFailed.store(false);
+
+    if (!g_ocrThread.joinable()) {
+        g_ocrThread = std::thread(OcrWorker);
+    }
+}
+
+static void StopOcrWorker() {
+    g_ocrStop.store(true);
+    g_ocrCv.notify_all();
+
+    if (g_ocrThread.joinable()) {
+        g_ocrThread.join();
+    }
+
+    g_ocrReady.store(false);
+}
+
+static void SubmitOcrFrame() {
+    if (!g_ocrReady.load() || !g_frameReady ||
+        !g_previewBits || g_width < 32 || g_height < 32) {
+        return;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    if (now - g_lastOcrSubmit < OCR_SUBMIT_INTERVAL_MS) {
+        return;
+    }
+
+    const size_t bytes =
+        static_cast<size_t>(g_width) *
+        static_cast<size_t>(g_height) * 4;
+
+    if (bytes == 0 || bytes > OCR_MAX_FRAME_BYTES) {
+        return;
+    }
+
+    std::vector<uint8_t> snapshot(bytes);
+    std::memcpy(snapshot.data(), g_previewBits, bytes);
+
+    {
+        std::lock_guard<std::mutex> lock(g_ocrQueueMutex);
+        // Keep only the newest frame; OCR must never build an unbounded queue.
+        g_ocrQueuedPixels = std::move(snapshot);
+        g_ocrQueuedWidth = g_width;
+        g_ocrQueuedHeight = g_height;
+    }
+
+    g_lastOcrSubmit = now;
+    g_ocrCv.notify_one();
 }
 
 static void SetStatus(const wchar_t* text) {
@@ -1910,6 +2141,100 @@ static void ImageToClient(
     clientY = rect.top + static_cast<int>(imageY * scaleY);
 }
 
+
+static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
+    if (!g_frameReady) {
+        return;
+    }
+
+    std::vector<OcrOverlayLine> lines;
+    ULONGLONG lastResult = 0;
+    DWORD lastMs = 0;
+    int imageWidth = 0;
+    int imageHeight = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(g_ocrResultsMutex);
+        lines = g_ocrLines;
+        lastResult = g_ocrLastResult;
+        lastMs = g_ocrLastMs;
+        imageWidth = g_ocrImageWidth;
+        imageHeight = g_ocrImageHeight;
+    }
+
+    const PreviewRect preview = GetPreviewRect(hwnd);
+    wchar_t info[180]{};
+
+    if (g_ocrFailed.load() && !g_ocrReady.load()) {
+        wcscpy_s(info, L"WINDOW OCR: unavailable (install a Windows OCR language)");
+    }
+    else if (!g_ocrReady.load()) {
+        wcscpy_s(info, L"WINDOW OCR: starting...");
+    }
+    else if (lastResult == 0) {
+        wcscpy_s(info, L"WINDOW OCR: waiting for first text scan...");
+    }
+    else {
+        const ULONGLONG ageSeconds =
+            (GetTickCount64() - lastResult) / 1000;
+        swprintf_s(
+            info,
+            L"WINDOW OCR: %zu lines | %lu ms | %llu s old",
+            lines.size(),
+            static_cast<unsigned long>(lastMs),
+            static_cast<unsigned long long>(ageSeconds)
+        );
+    }
+
+    const int oldMode = SetBkMode(hdc, TRANSPARENT);
+    const COLORREF oldColor = SetTextColor(hdc, RGB(255, 218, 110));
+    TextOutW(
+        hdc,
+        preview.left + 8,
+        preview.top + 8,
+        info,
+        static_cast<int>(wcslen(info))
+    );
+    SetTextColor(hdc, oldColor);
+    SetBkMode(hdc, oldMode);
+
+    if (lastResult == 0 ||
+        GetTickCount64() - lastResult > 6000 ||
+        imageWidth != g_width ||
+        imageHeight != g_height) {
+        return;
+    }
+
+    HPEN pen = CreatePen(PS_DOT, 1, RGB(255, 190, 40));
+    HGDIOBJ oldPen = SelectObject(hdc, pen);
+    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+    const int labelMode = SetBkMode(hdc, TRANSPARENT);
+    const COLORREF labelColor = SetTextColor(hdc, RGB(255, 225, 130));
+
+    for (const auto& line : lines) {
+        int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        ImageToClient(hwnd, line.left, line.top, x1, y1);
+        ImageToClient(hwnd, line.right, line.bottom, x2, y2);
+
+        Rectangle(hdc, x1, y1, x2, y2);
+
+        const int labelY = y1 > preview.top + 22 ? y1 - 17 : y2 + 1;
+        TextOutW(
+            hdc,
+            x1,
+            labelY,
+            line.text.c_str(),
+            static_cast<int>(line.text.size())
+        );
+    }
+
+    SetTextColor(hdc, labelColor);
+    SetBkMode(hdc, labelMode);
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(pen);
+}
+
 static void PollCapture(HWND window) {
     if (!g_captureStarted || !g_framePool) {
         if (!g_target || !IsWindow(g_target)) {
@@ -2007,6 +2332,8 @@ static void PollCapture(HWND window) {
         g_d3dContext->Unmap(g_staging, 0);
 
         g_frameReady = true;
+
+        SubmitOcrFrame();
 
         if (g_showLandmarks && GetTickCount64() - g_lastSceneScan >= 150) {
             ScanSceneLandmarks();
@@ -2410,6 +2737,7 @@ static void PaintPreview(
         DrawCharacterDetections(hwnd, hdc);
         DrawLandmarkOverlay(hwnd, hdc);
         DrawPlayerCandidateOverlay(hwnd, hdc);
+        DrawOcrOverlay(hwnd, hdc);
     }
     else {
         SetBkMode(hdc, TRANSPARENT);
@@ -2607,6 +2935,7 @@ LRESULT CALLBACK WindowProc(
     case WM_DESTROY:
         KillTimer(hwnd, 1);
 
+        StopOcrWorker();
         StopCharacterDetector();
         StopCapture();
 
@@ -2700,6 +3029,8 @@ int WINAPI wWinMain(
 
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
+
+    StartOcrWorker();
 
     if (InitializeCharacterDetector()) {
         StartCharacterDetectorWorker();
