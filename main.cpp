@@ -1150,8 +1150,9 @@ static void CharacterDetectorLoop() {
         {
             std::unique_lock<std::mutex> lock(g_detectorQueueMutex);
 
-            g_detectorCv.wait(lock, [] {
-                return g_detectorStop.load() || g_detectorQueuedSequence != 0;
+            g_detectorCv.wait(lock, [&] {
+                return g_detectorStop.load() ||
+                    g_detectorQueuedSequence != lastProcessedSequence;
             });
 
             if (g_detectorStop.load()) {
