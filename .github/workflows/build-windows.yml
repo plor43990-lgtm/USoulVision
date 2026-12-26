@@ -59,7 +59,7 @@ jobs:
             throw "ONNX Runtime import library was not found"
           }
 
-          Get-ChildItem "$ortRoot/bin/*.dll" | Copy-Item -Destination "build" -Force
+          Get-ChildItem "$ortRoot/lib/*.dll" | Copy-Item -Destination "build" -Force
 
           $licenseUrl = "https://raw.githubusercontent.com/rolpon-cpp/roblox-yolo-detector/main/LICENSE"
           Invoke-WebRequest -Uri $licenseUrl -OutFile "build/ROBLOX-YOLO-LICENSE.txt"
