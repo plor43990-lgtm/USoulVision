@@ -20,12 +20,63 @@ jobs:
       - name: Set up MSVC
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Compile
+      - name: Set up Python for model export
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Prepare ONNX model and runtime
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path build | Out-Null
 
-          cl.exe /nologo /std:c++20 /EHsc /O2 /W4 /DUNICODE /D_UNICODE main.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib d3d11.lib dxgi.lib windowsapp.lib runtimeobject.lib /OUT:build/USoulVision.exe
+          $modelUrl = "https://raw.githubusercontent.com/rolpon-cpp/roblox-yolo-detector/main/models/rblx-yolo-cheetah.pt"
+          Invoke-WebRequest -Uri $modelUrl -OutFile "build/rblx-yolo-cheetah.pt"
+
+          if ((Get-Item "build/rblx-yolo-cheetah.pt").Length -ne 5497147) {
+            throw "Roblox character model download has an unexpected size"
+          }
+
+          python -m pip install --upgrade pip
+          python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install ultralytics==8.4.213 onnx
+
+          python -c "from ultralytics import YOLO; YOLO('build/rblx-yolo-cheetah.pt').export(format='onnx', imgsz=[576,1024], opset=17, nms=False, max_det=300, dynamic=False, simplify=False, device='cpu')"
+
+          if (!(Test-Path "build/rblx-yolo-cheetah.onnx")) {
+            throw "ONNX export did not create the character model"
+          }
+
+          $ortZip = "build/onnxruntime-win-x64-1.32.0.zip"
+          Invoke-WebRequest -Uri "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip" -OutFile $ortZip
+          Expand-Archive -Path $ortZip -DestinationPath "build/ort" -Force
+
+          $ortRoot = "build/ort/onnxruntime-win-x64-1.32.0"
+          if (!(Test-Path "$ortRoot/include/onnxruntime_cxx_api.h")) {
+            throw "ONNX Runtime headers were not found"
+          }
+          if (!(Test-Path "$ortRoot/lib/onnxruntime.lib")) {
+            throw "ONNX Runtime import library was not found"
+          }
+
+          Get-ChildItem "$ortRoot/bin/*.dll" | Copy-Item -Destination "build" -Force
+
+          @"
+          Roblox character detection model:
+          - Project: https://github.com/rolpon-cpp/roblox-yolo-detector
+          - Checkpoint: models/rblx-yolo-cheetah.pt (YOLO26n Cheetah)
+          - Export: ONNX, 1024x576, single class 'character'
+          - License: AGPL-3.0 (see upstream repository LICENSE)
+          - The model detects Roblox characters/NPC rigs; it does not identify Endo by name.
+          - Local-player selection is a screen-position heuristic and must be verified in-game.
+          "@ | Set-Content "build/THIRD_PARTY_NOTICES.txt" -Encoding utf8
+
+      - name: Compile
+        shell: pwsh
+        run: |
+          $ortRoot = "build/ort/onnxruntime-win-x64-1.32.0"
+
+          cl.exe /nologo /std:c++20 /EHsc /O2 /W4 /DUNICODE /D_UNICODE /I"$ortRoot/include" main.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib d3d11.lib dxgi.lib windowsapp.lib runtimeobject.lib /LIBPATH:"$ortRoot/lib" onnxruntime.lib /OUT:build/USoulVision.exe
 
           if ($LASTEXITCODE -ne 0) {
             throw "C++ compilation or linking failed"
@@ -35,9 +86,25 @@ jobs:
             throw "EXE was not created"
           }
 
-      - name: Upload EXE
+      - name: Package application
+        shell: pwsh
+        run: |
+          $files = @(
+            "build/USoulVision.exe",
+            "build/rblx-yolo-cheetah.onnx",
+            "build/THIRD_PARTY_NOTICES.txt"
+          )
+          $files += Get-ChildItem "build/onnxruntime*.dll" | ForEach-Object { $_.FullName }
+
+          if ($files.Count -lt 4) {
+            throw "The ONNX Runtime DLL was not copied into the build folder"
+          }
+
+          Compress-Archive -Path $files -DestinationPath "build/USoulVision-AutoVision-Windows-x64.zip" -Force
+
+      - name: Upload application package
         uses: actions/upload-artifact@v4
         with:
-          name: USoulVision-Stage4-Landmark-Vision-Windows-x64
-          path: build/USoulVision.exe
+          name: USoulVision-AutoVision-Windows-x64
+          path: build/USoulVision-AutoVision-Windows-x64.zip
           if-no-files-found: error
