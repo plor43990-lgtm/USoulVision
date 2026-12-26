@@ -97,6 +97,24 @@ static DWORD g_sceneScanMs = 0;
 static bool g_showLandmarks = true;
 static constexpr int SCENE_SCAN_STEP = 4;
 
+// A self-avatar proposal is generated automatically from the expected
+// third-person camera region. It is diagnostic until validated on real frames.
+struct PlayerCandidate {
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    double score = 0.0;
+    bool valid = false;
+};
+
+static PlayerCandidate g_playerCandidate{};
+static ULONGLONG g_lastPlayerScan = 0;
+static DWORD g_playerScanMs = 0;
+static int g_playerCandidateStableFrames = 0;
+static bool g_showPlayerCandidate = true;
+static constexpr int PLAYER_SCAN_INTERVAL_MS = 350;
+
 struct PreviewRect {
     int left;
     int top;
@@ -484,6 +502,239 @@ static uint8_t GrayAt(int x, int y) {
     return static_cast<uint8_t>(
         (r * 77 + g * 150 + b * 29) >> 8
     );
+}
+
+struct EdgeStats {
+    double mean = 0.0;
+    double density = 0.0;
+};
+
+static EdgeStats MeasureEdges(int left, int top, int width, int height, int step) {
+    EdgeStats stats{};
+    if (width < 8 || height < 8) {
+        return stats;
+    }
+
+    uint64_t magnitudeSum = 0;
+    uint64_t edgeCount = 0;
+    uint64_t sampleCount = 0;
+
+    const int right = std::min(g_width - 4, left + width);
+    const int bottom = std::min(g_height - 4, top + height);
+
+    for (int y = std::max(4, top + 3); y < bottom - 3; y += step) {
+        for (int x = std::max(4, left + 3); x < right - 3; x += step) {
+            const int gx = std::abs(
+                static_cast<int>(GrayAt(x + 3, y)) -
+                static_cast<int>(GrayAt(x - 3, y))
+            );
+            const int gy = std::abs(
+                static_cast<int>(GrayAt(x, y + 3)) -
+                static_cast<int>(GrayAt(x, y - 3))
+            );
+
+            const int magnitude = (gx + gy) / 2;
+            magnitudeSum += static_cast<uint64_t>(magnitude);
+
+            if (magnitude >= 22) {
+                ++edgeCount;
+            }
+
+            ++sampleCount;
+        }
+    }
+
+    if (sampleCount != 0) {
+        stats.mean = static_cast<double>(magnitudeSum) /
+            static_cast<double>(sampleCount);
+        stats.density = static_cast<double>(edgeCount) /
+            static_cast<double>(sampleCount);
+    }
+
+    return stats;
+}
+
+static double Clamp01(double value) noexcept {
+    return std::clamp(value, 0.0, 1.0);
+}
+
+static void ScanPlayerCandidate() {
+    if (!g_frameReady || !g_previewBits || g_width < 160 || g_height < 160) {
+        g_playerCandidate.valid = false;
+        g_playerCandidateStableFrames = 0;
+        return;
+    }
+
+    const ULONGLONG started = GetTickCount64();
+
+    PlayerCandidate best{};
+    double bestScore = 0.0;
+
+    // Roblox third-person view normally places the local avatar near the
+    // horizontal center and below the vertical midpoint. Search a bounded
+    // region rather than scanning the whole frame.
+    const double heightFractions[] = { 0.13, 0.17, 0.21, 0.25 };
+    const int scanLeft = static_cast<int>(g_width * 0.34);
+    const int scanRight = static_cast<int>(g_width * 0.66);
+    const int scanTop = static_cast<int>(g_height * 0.34);
+    const int scanBottom = static_cast<int>(g_height * 0.78);
+
+    for (double fraction : heightFractions) {
+        const int h = std::clamp(
+            static_cast<int>(g_height * fraction),
+            64,
+            std::max(64, static_cast<int>(g_height * 0.30))
+        );
+        const int w = std::clamp(static_cast<int>(h * 0.42), 28, 120);
+
+        const int stepX = std::max(10, w / 4);
+        const int stepY = std::max(10, h / 5);
+
+        for (int centerY = scanTop; centerY <= scanBottom; centerY += stepY) {
+            const int top = centerY - h / 2;
+            if (top < 4 || top + h >= g_height - 4) {
+                continue;
+            }
+
+            for (int centerX = scanLeft; centerX <= scanRight; centerX += stepX) {
+                const int left = centerX - w / 2;
+                if (left < 4 || left + w >= g_width - 4) {
+                    continue;
+                }
+
+                const EdgeStats inside = MeasureEdges(left, top, w, h, 6);
+
+                // Measure a thin outside ring to reject windows that simply
+                // cover a uniformly detailed part of the background.
+                const int margin = 8;
+                const EdgeStats topRing = MeasureEdges(
+                    left - margin, top - margin, w + margin * 2, margin + 4, 6
+                );
+                const EdgeStats bottomRing = MeasureEdges(
+                    left - margin, top + h - 4, w + margin * 2, margin + 4, 6
+                );
+                const EdgeStats leftRing = MeasureEdges(
+                    left - margin, top, margin + 4, h, 6
+                );
+                const EdgeStats rightRing = MeasureEdges(
+                    left + w - 4, top, margin + 4, h, 6
+                );
+
+                const double ringMean = (
+                    topRing.mean + bottomRing.mean +
+                    leftRing.mean + rightRing.mean
+                ) * 0.25;
+
+                const double edgeScore = Clamp01(inside.mean / 38.0);
+                const double contrastScore = Clamp01(
+                    (inside.mean - ringMean + 5.0) / 24.0
+                );
+                const double densityScore = Clamp01(inside.density / 0.42);
+
+                const double normalizedX =
+                    (static_cast<double>(centerX) / g_width - 0.5) / 0.20;
+                const double normalizedY =
+                    (static_cast<double>(centerY) / g_height - 0.61) / 0.24;
+
+                const double centerScore = std::exp(
+                    -0.5 * (
+                        normalizedX * normalizedX +
+                        normalizedY * normalizedY
+                    )
+                );
+
+                const double score =
+                    0.38 * edgeScore +
+                    0.20 * contrastScore +
+                    0.17 * densityScore +
+                    0.25 * centerScore;
+
+                if (score > bestScore) {
+                    bestScore = score;
+                    best.left = left;
+                    best.top = top;
+                    best.right = left + w;
+                    best.bottom = top + h;
+                    best.score = score;
+                    best.valid = true;
+                }
+            }
+        }
+    }
+
+    // Require temporal consistency before drawing a candidate. This prevents
+    // one-frame noise from looking like a confirmed player detection.
+    if (best.valid && best.score >= 0.50) {
+        if (g_playerCandidate.valid) {
+            const int oldX = (g_playerCandidate.left + g_playerCandidate.right) / 2;
+            const int oldY = (g_playerCandidate.top + g_playerCandidate.bottom) / 2;
+            const int newX = (best.left + best.right) / 2;
+            const int newY = (best.top + best.bottom) / 2;
+
+            const int dx = newX - oldX;
+            const int dy = newY - oldY;
+            const double distance = std::sqrt(
+                static_cast<double>(dx * dx + dy * dy)
+            );
+
+            const int tolerance = std::max(
+                24,
+                (g_playerCandidate.bottom - g_playerCandidate.top) / 3
+            );
+
+            if (distance <= tolerance) {
+                g_playerCandidate.left =
+                    (g_playerCandidate.left * 2 + best.left) / 3;
+                g_playerCandidate.top =
+                    (g_playerCandidate.top * 2 + best.top) / 3;
+                g_playerCandidate.right =
+                    (g_playerCandidate.right * 2 + best.right) / 3;
+                g_playerCandidate.bottom =
+                    (g_playerCandidate.bottom * 2 + best.bottom) / 3;
+                g_playerCandidate.score =
+                    g_playerCandidate.score * 0.55 + best.score * 0.45;
+                ++g_playerCandidateStableFrames;
+            }
+            else {
+                g_playerCandidate = best;
+                g_playerCandidateStableFrames = 1;
+            }
+        }
+        else {
+            g_playerCandidate = best;
+            g_playerCandidateStableFrames = 1;
+        }
+    }
+    else {
+        g_playerCandidate.valid = false;
+        g_playerCandidateStableFrames = 0;
+    }
+
+    g_playerScanMs = static_cast<DWORD>(GetTickCount64() - started);
+    g_lastPlayerScan = GetTickCount64();
+
+    if (!g_tracking) {
+        wchar_t status[256]{};
+
+        if (g_playerCandidate.valid && g_playerCandidateStableFrames >= 2) {
+            swprintf_s(
+                status,
+                L"Player candidate (heuristic) | score %.2f | stable %d | scan %lu ms | F2: toggle",
+                g_playerCandidate.score,
+                g_playerCandidateStableFrames,
+                static_cast<unsigned long>(g_playerScanMs)
+            );
+        }
+        else {
+            swprintf_s(
+                status,
+                L"Searching player region | candidate not confirmed | scan %lu ms | F2: toggle",
+                static_cast<unsigned long>(g_playerScanMs)
+            );
+        }
+
+        SetStatus(status);
+    }
 }
 
 static bool CreateTemplate(
@@ -1060,13 +1311,17 @@ static void PollCapture(HWND window) {
             ScanSceneLandmarks();
         }
 
+        if (GetTickCount64() - g_lastPlayerScan >= PLAYER_SCAN_INTERVAL_MS) {
+            ScanPlayerCandidate();
+        }
+
         if (g_tracking && !g_selecting) {
             TrackPlayer();
         }
 
         if (!g_tracking && !g_selecting) {
             SetStatus(
-                L"Automatic scene scan active. F1 toggles landmark boxes; drag only for optional player tracking."
+                L"Automatic scene scan active. F1: landmarks, F2: player candidate, drag: optional manual tracker."
             );
         }
 
@@ -1266,6 +1521,39 @@ static void DrawLandmarkOverlay(HWND hwnd, HDC hdc) {
     SetBkMode(hdc, oldMode);
 }
 
+static void DrawPlayerCandidateOverlay(HWND hwnd, HDC hdc) {
+    if (!g_showPlayerCandidate ||
+        !g_playerCandidate.valid ||
+        g_playerCandidateStableFrames < 2 ||
+        g_playerCandidate.score < 0.50) {
+        return;
+    }
+
+    int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    ImageToClient(hwnd, g_playerCandidate.left, g_playerCandidate.top, x1, y1);
+    ImageToClient(hwnd, g_playerCandidate.right, g_playerCandidate.bottom, x2, y2);
+
+    HPEN pen = CreatePen(PS_SOLID, 3, RGB(255, 150, 35));
+    HGDIOBJ oldPen = SelectObject(hdc, pen);
+    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+
+    Rectangle(hdc, x1, y1, x2, y2);
+
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(pen);
+
+    wchar_t label[128]{};
+    swprintf_s(label, L"PLAYER CANDIDATE? %.2f", g_playerCandidate.score);
+
+    const int oldMode = SetBkMode(hdc, TRANSPARENT);
+    const COLORREF oldColor = SetTextColor(hdc, RGB(255, 170, 70));
+    TextOutW(hdc, x1 + 2, std::max(0, y1 - 18), label,
+        static_cast<int>(wcslen(label)));
+    SetTextColor(hdc, oldColor);
+    SetBkMode(hdc, oldMode);
+}
+
 static void PaintPreview(
     HWND hwnd,
     HDC hdc
@@ -1324,6 +1612,7 @@ static void PaintPreview(
 
         DrawTrackingOverlay(hwnd, hdc);
         DrawLandmarkOverlay(hwnd, hdc);
+        DrawPlayerCandidateOverlay(hwnd, hdc);
     }
     else {
         SetBkMode(hdc, TRANSPARENT);
@@ -1478,6 +1767,12 @@ LRESULT CALLBACK WindowProc(
         return 0;
 
     case WM_KEYDOWN:
+        if (wp == VK_F2) {
+            g_showPlayerCandidate = !g_showPlayerCandidate;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
         if (wp == VK_F1) {
             g_showLandmarks = !g_showLandmarks;
             InvalidateRect(hwnd, nullptr, FALSE);
