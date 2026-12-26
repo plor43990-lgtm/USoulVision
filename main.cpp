@@ -2135,6 +2135,45 @@ static void DrawPlayerCandidateOverlay(HWND hwnd, HDC hdc) {
 }
 
 
+// Stage 5: choose a visual target candidate from non-player character detections.
+// This is intentionally diagnostic-only: the detector class is generic and does
+// not prove that a detected rig is a boss. No input is sent from this code.
+static bool SelectTargetCandidate(CharacterDetection& selected, float& score) {
+    std::vector<CharacterDetection> detections;
+    {
+        std::lock_guard<std::mutex> lock(g_characterResultsMutex);
+        detections = g_characterDetections;
+    }
+
+    if (g_width <= 0 || g_height <= 0) return false;
+
+    const double centerX = g_width * 0.5;
+    const double centerY = g_height * 0.5;
+    const double maxDistance = std::hypot(centerX, centerY);
+    double bestScore = -1.0;
+    bool found = false;
+
+    for (const auto& box : detections) {
+        if (box.likelyLocalPlayer || box.right <= box.left || box.bottom <= box.top)
+            continue;
+
+        const double boxX = (box.left + box.right) * 0.5;
+        const double boxY = (box.top + box.bottom) * 0.5;
+        const double distance = std::hypot(boxX - centerX, boxY - centerY);
+        const double centerScore = std::clamp(1.0 - distance / maxDistance, 0.0, 1.0);
+        const double candidateScore = 0.75 * centerScore + 0.25 * box.confidence;
+
+        if (candidateScore > bestScore) {
+            bestScore = candidateScore;
+            selected = box;
+            found = true;
+        }
+    }
+
+    score = found ? static_cast<float>(bestScore) : 0.0f;
+    return found;
+}
+
 static void DrawCharacterDetections(HWND hwnd, HDC hdc) {
     if (!g_detectorReady.load() || !g_frameReady) {
         return;
@@ -2187,6 +2226,31 @@ static void DrawCharacterDetections(HWND hwnd, HDC hdc) {
             static_cast<int>(wcslen(label))
         );
 
+        SetTextColor(hdc, oldColor);
+        SetBkMode(hdc, oldMode);
+    }
+
+    CharacterDetection target{};
+    float targetScore = 0.0f;
+    if (SelectTargetCandidate(target, targetScore)) {
+        int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        ImageToClient(hwnd, target.left, target.top, x1, y1);
+        ImageToClient(hwnd, target.right, target.bottom, x2, y2);
+
+        HPEN targetPen = CreatePen(PS_SOLID, 3, RGB(235, 80, 220));
+        HGDIOBJ oldTargetPen = SelectObject(hdc, targetPen);
+        HGDIOBJ oldTargetBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+        Rectangle(hdc, x1, y1, x2, y2);
+        SelectObject(hdc, oldTargetBrush);
+        SelectObject(hdc, oldTargetPen);
+        DeleteObject(targetPen);
+
+        wchar_t targetLabel[128]{};
+        swprintf_s(targetLabel, L"TARGET CANDIDATE? %.2f - NOT BOSS VERIFIED", targetScore);
+        const int oldMode = SetBkMode(hdc, TRANSPARENT);
+        const COLORREF oldColor = SetTextColor(hdc, RGB(255, 110, 235));
+        TextOutW(hdc, x1 + 2, std::max(0, y1 - 36), targetLabel,
+            static_cast<int>(wcslen(targetLabel)));
         SetTextColor(hdc, oldColor);
         SetBkMode(hdc, oldMode);
     }
