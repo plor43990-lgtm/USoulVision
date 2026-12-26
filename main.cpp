@@ -1146,18 +1146,18 @@ static std::vector<CharacterDetection> RunCharacterDetector(
 }
 
 // Called while g_characterResultsMutex is held, once per new inference result.
-static void UpdateTargetCandidateLocked(const std::vector<CharacterDetection>& detections) {
+static void UpdateTargetCandidateLocked(const std::vector<CharacterDetection>& detections, int frameWidth, int frameHeight) {
     const double frameDiagonal = std::hypot(
-        static_cast<double>(g_detectorQueuedWidth),
-        static_cast<double>(g_detectorQueuedHeight));
+        static_cast<double>(frameWidth),
+        static_cast<double>(frameHeight));
     if (frameDiagonal <= 1.0) {
         g_targetCandidateValid = false;
         g_targetCandidateStableFrames = 0;
         return;
     }
 
-    const double centerX = g_detectorQueuedWidth * 0.5;
-    const double centerY = g_detectorQueuedHeight * 0.5;
+    const double centerX = frameWidth * 0.5;
+    const double centerY = frameHeight * 0.5;
     double bestScore = -1.0;
     const CharacterDetection* best = nullptr;
 
@@ -1245,7 +1245,7 @@ static void CharacterDetectorLoop() {
             {
                 std::lock_guard<std::mutex> lock(g_characterResultsMutex);
                 g_characterDetections = std::move(result);
-                UpdateTargetCandidateLocked(g_characterDetections);
+                UpdateTargetCandidateLocked(g_characterDetections, width, height);
                 g_detectorInferenceMs = elapsed;
                 g_detectorFailed = false;
             }
