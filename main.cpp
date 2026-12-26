@@ -216,7 +216,11 @@ enum class HudSignalKind : int {
     Level,
     Tp,
     Cooldown,
-    Buff
+    Buff,
+    Consumable,
+    Loadout,
+    ItemSet,
+    ArmorSet
 };
 
 struct HudSignal {
@@ -265,6 +269,37 @@ static bool HasHudWord(const std::wstring& text, const wchar_t* word) {
         position = normalized.find(needle, position + 1);
     }
 
+    return false;
+}
+
+static bool HasHudPhrase(const std::wstring& text, const wchar_t* phrase) {
+    return UpperAscii(text).find(phrase) != std::wstring::npos;
+}
+
+static bool IsKnownConsumableName(const std::wstring& text) {
+    static const wchar_t* names[] = {
+        L"MULTIVERSAL SOUL OF BRAVERY",
+        L"MULTIVERSE SOUL OF BRAVERY",
+        L"HELP FROM THE VOID",
+        L"RAINING CLOUD COOKIE",
+        L"FLAMING MOON COOKIE",
+        L"SOUL OF KINDNESS",
+        L"SANZU BEAN",
+        L"X SOUL",
+        L"S.POTION",
+        L"HOT CAT",
+        L"HEART DONUT",
+        L"ASTRONAUT FOOD",
+        L"PAPYRUS SPAGHETTI",
+        L"LEGENDARY HERO",
+        L"NICE CREAM",
+        L"MONSTER CANDY",
+        L"TEMMIE FLAKES"
+    };
+
+    for (const auto* name : names) {
+        if (HasHudPhrase(text, name)) return true;
+    }
     return false;
 }
 
@@ -345,13 +380,35 @@ static std::vector<HudSignal> ParseHudSignals(
             kind = HudSignalKind::Buff;
             recognized = true;
         }
+        else if (IsKnownConsumableName(upper)) {
+            kind = HudSignalKind::Consumable;
+            recognized = true;
+        }
+        else if (HasHudWord(upper, L"LOADOUT")) {
+            kind = HudSignalKind::Loadout;
+            recognized = true;
+        }
+        else if (HasHudPhrase(upper, L"ITEM SET")) {
+            kind = HudSignalKind::ItemSet;
+            recognized = true;
+        }
+        else if (HasHudPhrase(upper, L"ARMOR SET") ||
+            HasHudPhrase(upper, L"ARMOUR SET")) {
+            kind = HudSignalKind::ArmorSet;
+            recognized = true;
+        }
 
         if (!recognized) {
             continue;
         }
 
         const auto numbers = ExtractHudNumbers(line.text);
-        if (numbers.empty() && kind != HudSignalKind::Buff) {
+        if (numbers.empty() &&
+            kind != HudSignalKind::Buff &&
+            kind != HudSignalKind::Consumable &&
+            kind != HudSignalKind::Loadout &&
+            kind != HudSignalKind::ItemSet &&
+            kind != HudSignalKind::ArmorSet) {
             continue;
         }
 
@@ -418,6 +475,10 @@ static COLORREF HudSignalColor(HudSignalKind kind) {
     case HudSignalKind::Tp: return RGB(210, 145, 255);
     case HudSignalKind::Cooldown: return RGB(255, 185, 75);
     case HudSignalKind::Buff: return RGB(100, 235, 145);
+    case HudSignalKind::Consumable: return RGB(110, 235, 210);
+    case HudSignalKind::Loadout: return RGB(190, 160, 255);
+    case HudSignalKind::ItemSet: return RGB(150, 190, 255);
+    case HudSignalKind::ArmorSet: return RGB(255, 170, 110);
     default: return RGB(255, 190, 40);
     }
 }
@@ -430,6 +491,10 @@ static std::wstring HudSignalLabel(const HudSignal& signal) {
     case HudSignalKind::Tp: name = L"TP"; break;
     case HudSignalKind::Cooldown: name = L"COOLDOWN"; break;
     case HudSignalKind::Buff: name = L"BUFF TEXT"; break;
+    case HudSignalKind::Consumable: name = L"CONSUMABLE?"; break;
+    case HudSignalKind::Loadout: name = L"LOADOUT MENU"; break;
+    case HudSignalKind::ItemSet: name = L"ITEM SET"; break;
+    case HudSignalKind::ArmorSet: name = L"ARMOR SET"; break;
     }
 
     std::wstring label(name);
@@ -2450,6 +2515,10 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
     size_t tpCount = 0;
     size_t cooldownCount = 0;
     size_t buffCount = 0;
+    size_t consumableCount = 0;
+    size_t loadoutCount = 0;
+    size_t itemSetCount = 0;
+    size_t armorSetCount = 0;
 
     for (const auto& signal : signals) {
         switch (signal.kind) {
@@ -2461,6 +2530,10 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         case HudSignalKind::Tp: ++tpCount; break;
         case HudSignalKind::Cooldown: ++cooldownCount; break;
         case HudSignalKind::Buff: ++buffCount; break;
+        case HudSignalKind::Consumable: ++consumableCount; break;
+        case HudSignalKind::Loadout: ++loadoutCount; break;
+        case HudSignalKind::ItemSet: ++itemSetCount; break;
+        case HudSignalKind::ArmorSet: ++armorSetCount; break;
         }
     }
 
@@ -2481,7 +2554,7 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
             (GetTickCount64() - lastResult) / 1000;
         swprintf_s(
             info,
-            L"OCR %zu lines | HP %zu (%zu repeat) | LV %zu | TP %zu | CD %zu | BUFF %zu | %lu ms | %llu s",
+            L"OCR %zu lines | HP %zu (%zu repeat) | LV %zu | TP %zu | CD %zu | BUFF %zu | FOOD %zu | LOADOUT %zu | ITEM %zu | ARMOR %zu | %lu ms | %llu s",
             lines.size(),
             hpCount,
             stableHpCount,
@@ -2489,6 +2562,10 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
             tpCount,
             cooldownCount,
             buffCount,
+            consumableCount,
+            loadoutCount,
+            itemSetCount,
+            armorSetCount,
             static_cast<unsigned long>(lastMs),
             static_cast<unsigned long long>(ageSeconds)
         );
