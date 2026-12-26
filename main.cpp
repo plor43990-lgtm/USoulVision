@@ -663,7 +663,6 @@ static void OcrWorker() {
                 lines.reserve(result.Lines().Size());
 
                 for (const auto& line : result.Lines()) {
-                    const auto bounds = line.BoundingRect();
                     const auto text = line.Text();
 
                     if (text.empty()) {
