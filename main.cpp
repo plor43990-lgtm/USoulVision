@@ -77,7 +77,25 @@ static constexpr int TEMPLATE_SAMPLE_STEP = 3;
 static constexpr int MAX_TEMPLATE_WIDTH = 240;
 static constexpr int MAX_TEMPLATE_HEIGHT = 300;
 
+
 static constexpr double MAX_TRACK_ERROR = 58.0;
+
+// Automatic scene landmarks. This scan is deliberately diagnostic-only:
+// it labels color regions but never moves the player based on an unverified guess.
+struct LandmarkBox {
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    int kind = 0; // 1=yellow, 2=blue, 3=green
+    int area = 0;
+};
+
+static std::vector<LandmarkBox> g_landmarks;
+static ULONGLONG g_lastSceneScan = 0;
+static DWORD g_sceneScanMs = 0;
+static bool g_showLandmarks = true;
+static constexpr int SCENE_SCAN_STEP = 4;
 
 struct PreviewRect {
     int left;
@@ -640,6 +658,200 @@ static void TrackPlayer() {
     SetTrackingStatus();
 }
 
+static uint8_t ClassifyScenePixel(int x, int y) noexcept {
+    if (!g_previewBits || x < 0 || y < 0 || x >= g_width || y >= g_height) {
+        return 0;
+    }
+
+    const auto* pixels = static_cast<const uint8_t*>(g_previewBits);
+    const size_t index = (static_cast<size_t>(y) * g_width + x) * 4;
+
+    const double b = pixels[index + 0] / 255.0;
+    const double g = pixels[index + 1] / 255.0;
+    const double r = pixels[index + 2] / 255.0;
+
+    const double maximum = std::max({ r, g, b });
+    const double minimum = std::min({ r, g, b });
+    const double delta = maximum - minimum;
+
+    if (maximum < 0.30 || delta < 0.12) {
+        return 0;
+    }
+
+    double hue = 0.0;
+    if (delta > 0.0001) {
+        if (maximum == r) {
+            hue = 60.0 * std::fmod((g - b) / delta, 6.0);
+        }
+        else if (maximum == g) {
+            hue = 60.0 * (((b - r) / delta) + 2.0);
+        }
+        else {
+            hue = 60.0 * (((r - g) / delta) + 4.0);
+        }
+    }
+
+    if (hue < 0.0) {
+        hue += 360.0;
+    }
+
+    const double saturation = maximum <= 0.0001 ? 0.0 : delta / maximum;
+
+    if (saturation < 0.36) {
+        return 0;
+    }
+
+    // Broad color families, not exact object recognition:
+    // yellow flowers / yellow objects, blue platforms, green vegetation.
+    if (hue >= 28.0 && hue <= 70.0 && maximum > 0.38) {
+        return 1;
+    }
+    if (hue >= 190.0 && hue <= 260.0 && maximum > 0.25) {
+        return 2;
+    }
+    if (hue >= 75.0 && hue <= 165.0 && maximum > 0.25) {
+        return 3;
+    }
+
+    return 0;
+}
+
+static void ScanSceneLandmarks() {
+    if (!g_frameReady || !g_previewBits || g_width <= 0 || g_height <= 0) {
+        return;
+    }
+
+    const ULONGLONG started = GetTickCount64();
+    const int columns = (g_width + SCENE_SCAN_STEP - 1) / SCENE_SCAN_STEP;
+    const int rows = (g_height + SCENE_SCAN_STEP - 1) / SCENE_SCAN_STEP;
+
+    if (columns <= 0 || rows <= 0) {
+        return;
+    }
+
+    const size_t cellCount = static_cast<size_t>(columns) * rows;
+    std::vector<uint8_t> labels(cellCount, 0);
+    std::vector<uint8_t> visited(cellCount, 0);
+
+    for (int gy = 0; gy < rows; ++gy) {
+        const int py = std::min(g_height - 1, gy * SCENE_SCAN_STEP + SCENE_SCAN_STEP / 2);
+        for (int gx = 0; gx < columns; ++gx) {
+            const int px = std::min(g_width - 1, gx * SCENE_SCAN_STEP + SCENE_SCAN_STEP / 2);
+            labels[static_cast<size_t>(gy) * columns + gx] = ClassifyScenePixel(px, py);
+        }
+    }
+
+    std::vector<int> pending;
+    pending.reserve(2048);
+
+    std::vector<LandmarkBox> found;
+    found.reserve(32);
+
+    const int minimumArea[4] = { 0, 3, 7, 10 };
+    const int maximumArea = static_cast<int>(cellCount * 0.35);
+
+    for (int gy = 0; gy < rows; ++gy) {
+        for (int gx = 0; gx < columns; ++gx) {
+            const size_t seed = static_cast<size_t>(gy) * columns + gx;
+            const uint8_t kind = labels[seed];
+
+            if (kind == 0 || visited[seed]) {
+                continue;
+            }
+
+            pending.clear();
+            pending.push_back(static_cast<int>(seed));
+            visited[seed] = 1;
+
+            int area = 0;
+            int minX = gx;
+            int minY = gy;
+            int maxX = gx;
+            int maxY = gy;
+
+            while (!pending.empty()) {
+                const int current = pending.back();
+                pending.pop_back();
+
+                const int cx = current % columns;
+                const int cy = current / columns;
+
+                ++area;
+                minX = std::min(minX, cx);
+                minY = std::min(minY, cy);
+                maxX = std::max(maxX, cx);
+                maxY = std::max(maxY, cy);
+
+                const int neighbors[4] = {
+                    cx > 0 ? current - 1 : -1,
+                    cx + 1 < columns ? current + 1 : -1,
+                    cy > 0 ? current - columns : -1,
+                    cy + 1 < rows ? current + columns : -1
+                };
+
+                for (int next : neighbors) {
+                    if (next < 0) {
+                        continue;
+                    }
+
+                    const size_t nextIndex = static_cast<size_t>(next);
+                    if (!visited[nextIndex] && labels[nextIndex] == kind) {
+                        visited[nextIndex] = 1;
+                        pending.push_back(next);
+                    }
+                }
+            }
+
+            if (area < minimumArea[kind] || area > maximumArea) {
+                continue;
+            }
+
+            LandmarkBox box{};
+            box.left = minX * SCENE_SCAN_STEP;
+            box.top = minY * SCENE_SCAN_STEP;
+            box.right = std::min(g_width, (maxX + 1) * SCENE_SCAN_STEP);
+            box.bottom = std::min(g_height, (maxY + 1) * SCENE_SCAN_STEP);
+            box.kind = kind;
+            box.area = area;
+            found.push_back(box);
+        }
+    }
+
+    // Keep only a few largest regions per color to avoid clutter from HUD pixels.
+    std::stable_sort(found.begin(), found.end(),
+        [](const LandmarkBox& a, const LandmarkBox& b) {
+            if (a.kind != b.kind) {
+                return a.kind < b.kind;
+            }
+            return a.area > b.area;
+        });
+
+    g_landmarks.clear();
+    int kept[4] = { 0, 0, 0, 0 };
+
+    for (const auto& box : found) {
+        if (box.kind < 1 || box.kind > 3 || kept[box.kind] >= 6) {
+            continue;
+        }
+
+        g_landmarks.push_back(box);
+        ++kept[box.kind];
+    }
+
+    g_sceneScanMs = static_cast<DWORD>(GetTickCount64() - started);
+    g_lastSceneScan = GetTickCount64();
+
+    if (!g_tracking) {
+        wchar_t status[256]{};
+        swprintf_s(
+            status,
+            L"Auto scene scan | yellow: %d | blue: %d | green: %d | %lu ms | F1: boxes",
+            kept[1], kept[2], kept[3], static_cast<unsigned long>(g_sceneScanMs)
+        );
+        SetStatus(status);
+    }
+}
+
 static PreviewRect GetPreviewRect(HWND hwnd) {
     RECT client{};
     GetClientRect(hwnd, &client);
@@ -844,13 +1056,17 @@ static void PollCapture(HWND window) {
 
         g_frameReady = true;
 
+        if (GetTickCount64() - g_lastSceneScan >= 150) {
+            ScanSceneLandmarks();
+        }
+
         if (g_tracking && !g_selecting) {
             TrackPlayer();
         }
 
         if (!g_tracking && !g_selecting) {
             SetStatus(
-                L"Capture active. Drag a rectangle around your character."
+                L"Automatic scene scan active. F1 toggles landmark boxes; drag only for optional player tracking."
             );
         }
 
@@ -1002,6 +1218,54 @@ static void DrawTrackingOverlay(
     }
 }
 
+static void DrawLandmarkOverlay(HWND hwnd, HDC hdc) {
+    if (!g_showLandmarks) {
+        return;
+    }
+
+    const int colors[4] = {
+        RGB(255, 255, 255),
+        RGB(255, 215, 40),
+        RGB(70, 160, 255),
+        RGB(70, 220, 120)
+    };
+
+    const wchar_t* labels[4] = {
+        L"",
+        L"YELLOW",
+        L"BLUE",
+        L"GREEN"
+    };
+
+    const int oldMode = SetBkMode(hdc, TRANSPARENT);
+
+    for (const auto& box : g_landmarks) {
+        if (box.kind < 1 || box.kind > 3) {
+            continue;
+        }
+
+        int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        ImageToClient(hwnd, box.left, box.top, x1, y1);
+        ImageToClient(hwnd, box.right, box.bottom, x2, y2);
+
+        HPEN pen = CreatePen(PS_SOLID, 2, colors[box.kind]);
+        HGDIOBJ oldPen = SelectObject(hdc, pen);
+        HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+
+        Rectangle(hdc, x1, y1, x2, y2);
+
+        SelectObject(hdc, oldBrush);
+        SelectObject(hdc, oldPen);
+        DeleteObject(pen);
+
+        SetTextColor(hdc, colors[box.kind]);
+        TextOutW(hdc, x1 + 2, std::max(0, y1 - 16), labels[box.kind],
+            static_cast<int>(wcslen(labels[box.kind])));
+    }
+
+    SetBkMode(hdc, oldMode);
+}
+
 static void PaintPreview(
     HWND hwnd,
     HDC hdc
@@ -1059,6 +1323,7 @@ static void PaintPreview(
         DeleteDC(mem);
 
         DrawTrackingOverlay(hwnd, hdc);
+        DrawLandmarkOverlay(hwnd, hdc);
     }
     else {
         SetBkMode(hdc, TRANSPARENT);
@@ -1213,6 +1478,12 @@ LRESULT CALLBACK WindowProc(
         return 0;
 
     case WM_KEYDOWN:
+        if (wp == VK_F1) {
+            g_showLandmarks = !g_showLandmarks;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
         if (wp == VK_ESCAPE) {
             ClearTracking();
 
@@ -1300,7 +1571,7 @@ int WINAPI wWinMain(
 
     wc.lpfnWndProc = WindowProc;
     wc.hInstance = instance;
-    wc.lpszClassName = L"USoulVisionStage3";
+    wc.lpszClassName = L"USoulVisionStage4";
 
     wc.hCursor = LoadCursorW(
         nullptr,
@@ -1316,8 +1587,8 @@ int WINAPI wWinMain(
     }
 
     HWND hwnd = CreateWindowW(
-        L"USoulVisionStage3",
-        L"USoul Vision - Stage 3 Player Tracking",
+        L"USoulVisionStage4",
+        L"USoul Vision - Stage 4 Automatic Landmark Vision",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
