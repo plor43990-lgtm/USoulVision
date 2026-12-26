@@ -18,6 +18,7 @@
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <winrt/Windows.Graphics.Imaging.h>
 #include <winrt/Windows.Media.Ocr.h>
+#include <winrt/Windows.Globalization.h>
 #include <winrt/Windows.Storage.Streams.h>
 
 #include <string>
@@ -174,6 +175,7 @@ static float g_targetCandidateScore = 0.0f;
 // Windows built-in OCR diagnostics. This reads visible UI text from captured
 // frames so later combat logic can use verified HP, cooldown and buff signals.
 namespace WOCR = winrt::Windows::Media::Ocr;
+namespace WGL = winrt::Windows::Globalization;
 namespace WGI = winrt::Windows::Graphics::Imaging;
 namespace WSS = winrt::Windows::Storage::Streams;
 
@@ -290,7 +292,12 @@ static void OcrWorker() {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         apartmentInitialized = true;
 
-        auto engine = WOCR::OcrEngine::TryCreateFromUserProfileLanguages();
+        auto engine = WOCR::OcrEngine::TryCreateFromLanguage(
+            WGL::Language(L"en-US")
+        );
+        if (!engine) {
+            engine = WOCR::OcrEngine::TryCreateFromUserProfileLanguages();
+        }
         if (!engine) {
             g_ocrFailed.store(true);
             if (apartmentInitialized) {
@@ -360,15 +367,49 @@ static void OcrWorker() {
                         continue;
                     }
 
+                    bool hasBounds = false;
+                    float minX = 0.0f;
+                    float minY = 0.0f;
+                    float maxX = 0.0f;
+                    float maxY = 0.0f;
+
+                    // OcrLine exposes words; each OcrWord supplies its own
+                    // BoundingRect. Unite them to create a line-level box.
+                    for (const auto& word : line.Words()) {
+                        const auto wordBounds = word.BoundingRect();
+                        if (wordBounds.Width <= 0.0f ||
+                            wordBounds.Height <= 0.0f) {
+                            continue;
+                        }
+
+                        if (!hasBounds) {
+                            minX = wordBounds.X;
+                            minY = wordBounds.Y;
+                            maxX = wordBounds.X + wordBounds.Width;
+                            maxY = wordBounds.Y + wordBounds.Height;
+                            hasBounds = true;
+                        }
+                        else {
+                            minX = std::min(minX, wordBounds.X);
+                            minY = std::min(minY, wordBounds.Y);
+                            maxX = std::max(maxX, wordBounds.X + wordBounds.Width);
+                            maxY = std::max(maxY, wordBounds.Y + wordBounds.Height);
+                        }
+                    }
+
+                    if (!hasBounds) {
+                        continue;
+                    }
+
                     OcrOverlayLine item{};
                     item.left = std::clamp(
-                        static_cast<int>(std::floor(bounds.X)), 0, width - 1);
+                        static_cast<int>(std::floor(minX)), 0, width - 1);
                     item.top = std::clamp(
-                        static_cast<int>(std::floor(bounds.Y)), 0, height - 1);
+                        static_cast<int>(std::floor(minY)), 0, height - 1);
                     item.right = std::clamp(
-                        static_cast<int>(std::ceil(bounds.X + bounds.Width)), 0, width);
+                        static_cast<int>(std::ceil(maxX)), 0, width);
                     item.bottom = std::clamp(
-                        static_cast<int>(std::ceil(bounds.Y + bounds.Height)), 0, height);
+                        static_cast<int>(std::ceil(maxY)), 0, height);
                     item.text.assign(text.c_str());
 
                     if (item.text.size() > 160) {
