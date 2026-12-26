@@ -9,6 +9,8 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 
+#include <onnxruntime_cxx_api.h>
+
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
@@ -21,6 +23,13 @@
 #include <vector>
 #include <cmath>
 #include <cstdint>
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <thread>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -77,7 +86,80 @@ static constexpr int TEMPLATE_SAMPLE_STEP = 3;
 static constexpr int MAX_TEMPLATE_WIDTH = 240;
 static constexpr int MAX_TEMPLATE_HEIGHT = 300;
 
+
 static constexpr double MAX_TRACK_ERROR = 58.0;
+
+// Automatic scene landmarks. This scan is deliberately diagnostic-only:
+// it labels color regions but never moves the player based on an unverified guess.
+struct LandmarkBox {
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    int kind = 0; // 1=yellow, 2=blue, 3=green
+    int area = 0;
+};
+
+static std::vector<LandmarkBox> g_landmarks;
+static ULONGLONG g_lastSceneScan = 0;
+static DWORD g_sceneScanMs = 0;
+static bool g_showLandmarks = false;
+static constexpr int SCENE_SCAN_STEP = 4;
+
+// A self-avatar proposal is generated automatically from the expected
+// third-person camera region. It is diagnostic until validated on real frames.
+struct PlayerCandidate {
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    double score = 0.0;
+    bool valid = false;
+};
+
+static PlayerCandidate g_playerCandidate{};
+static ULONGLONG g_lastPlayerScan = 0;
+static DWORD g_playerScanMs = 0;
+static int g_playerCandidateStableFrames = 0;
+static bool g_showPlayerCandidate = false;
+static constexpr int PLAYER_SCAN_INTERVAL_MS = 350;
+
+// Roblox-specific character detector (YOLO26n Cheetah exported to ONNX).
+static constexpr int MODEL_INPUT_WIDTH = 1024;
+static constexpr int MODEL_INPUT_HEIGHT = 576;
+static constexpr ULONGLONG MODEL_SUBMIT_INTERVAL_MS = 220;
+static constexpr float MODEL_CONFIDENCE_THRESHOLD = 0.25f;
+
+struct CharacterDetection {
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    float confidence = 0.0f;
+    float playerLikelihood = 0.0f;
+    bool likelyLocalPlayer = false;
+};
+
+static std::unique_ptr<Ort::Env> g_ortEnv;
+static std::unique_ptr<Ort::Session> g_ortSession;
+static std::atomic<bool> g_detectorStop{ false };
+static std::atomic<bool> g_detectorReady{ false };
+static std::thread g_detectorThread;
+
+static std::mutex g_detectorQueueMutex;
+static std::condition_variable g_detectorCv;
+static std::vector<uint8_t> g_detectorQueuedFrame;
+static int g_detectorQueuedWidth = 0;
+static int g_detectorQueuedHeight = 0;
+static uint64_t g_detectorQueuedSequence = 0;
+
+static std::mutex g_characterResultsMutex;
+static std::vector<CharacterDetection> g_characterDetections;
+static DWORD g_detectorInferenceMs = 0;
+static ULONGLONG g_lastDetectorSubmit = 0;
+static ULONGLONG g_lastDetectorStatus = 0;
+static bool g_detectorFailed = false;
+
 
 struct PreviewRect {
     int left;
@@ -468,6 +550,784 @@ static uint8_t GrayAt(int x, int y) {
     );
 }
 
+struct EdgeStats {
+    double mean = 0.0;
+    double density = 0.0;
+};
+
+static EdgeStats MeasureEdges(int left, int top, int width, int height, int step) {
+    EdgeStats stats{};
+    if (width < 8 || height < 8) {
+        return stats;
+    }
+
+    uint64_t magnitudeSum = 0;
+    uint64_t edgeCount = 0;
+    uint64_t sampleCount = 0;
+
+    const int right = std::min(g_width - 4, left + width);
+    const int bottom = std::min(g_height - 4, top + height);
+
+    for (int y = std::max(4, top + 3); y < bottom - 3; y += step) {
+        for (int x = std::max(4, left + 3); x < right - 3; x += step) {
+            const int gx = std::abs(
+                static_cast<int>(GrayAt(x + 3, y)) -
+                static_cast<int>(GrayAt(x - 3, y))
+            );
+            const int gy = std::abs(
+                static_cast<int>(GrayAt(x, y + 3)) -
+                static_cast<int>(GrayAt(x, y - 3))
+            );
+
+            const int magnitude = (gx + gy) / 2;
+            magnitudeSum += static_cast<uint64_t>(magnitude);
+
+            if (magnitude >= 22) {
+                ++edgeCount;
+            }
+
+            ++sampleCount;
+        }
+    }
+
+    if (sampleCount != 0) {
+        stats.mean = static_cast<double>(magnitudeSum) /
+            static_cast<double>(sampleCount);
+        stats.density = static_cast<double>(edgeCount) /
+            static_cast<double>(sampleCount);
+    }
+
+    return stats;
+}
+
+static double Clamp01(double value) noexcept {
+    return std::clamp(value, 0.0, 1.0);
+}
+
+static void ScanPlayerCandidate() {
+    if (!g_frameReady || !g_previewBits || g_width < 160 || g_height < 160) {
+        g_playerCandidate.valid = false;
+        g_playerCandidateStableFrames = 0;
+        return;
+    }
+
+    const ULONGLONG started = GetTickCount64();
+
+    PlayerCandidate best{};
+    double bestScore = 0.0;
+
+    // Roblox third-person view normally places the local avatar near the
+    // horizontal center and below the vertical midpoint. Search a bounded
+    // region rather than scanning the whole frame.
+    const double heightFractions[] = { 0.13, 0.17, 0.21, 0.25 };
+    const int scanLeft = static_cast<int>(g_width * 0.34);
+    const int scanRight = static_cast<int>(g_width * 0.66);
+    const int scanTop = static_cast<int>(g_height * 0.34);
+    const int scanBottom = static_cast<int>(g_height * 0.78);
+
+    for (double fraction : heightFractions) {
+        const int h = std::clamp(
+            static_cast<int>(g_height * fraction),
+            64,
+            std::max(64, static_cast<int>(g_height * 0.30))
+        );
+        const int w = std::clamp(static_cast<int>(h * 0.42), 28, 120);
+
+        const int stepX = std::max(10, w / 4);
+        const int stepY = std::max(10, h / 5);
+
+        for (int centerY = scanTop; centerY <= scanBottom; centerY += stepY) {
+            const int top = centerY - h / 2;
+            if (top < 4 || top + h >= g_height - 4) {
+                continue;
+            }
+
+            for (int centerX = scanLeft; centerX <= scanRight; centerX += stepX) {
+                const int left = centerX - w / 2;
+                if (left < 4 || left + w >= g_width - 4) {
+                    continue;
+                }
+
+                const EdgeStats inside = MeasureEdges(left, top, w, h, 6);
+
+                // Measure a thin outside ring to reject windows that simply
+                // cover a uniformly detailed part of the background.
+                const int margin = 8;
+                const EdgeStats topRing = MeasureEdges(
+                    left - margin, top - margin, w + margin * 2, margin + 4, 6
+                );
+                const EdgeStats bottomRing = MeasureEdges(
+                    left - margin, top + h - 4, w + margin * 2, margin + 4, 6
+                );
+                const EdgeStats leftRing = MeasureEdges(
+                    left - margin, top, margin + 4, h, 6
+                );
+                const EdgeStats rightRing = MeasureEdges(
+                    left + w - 4, top, margin + 4, h, 6
+                );
+
+                const double ringMean = (
+                    topRing.mean + bottomRing.mean +
+                    leftRing.mean + rightRing.mean
+                ) * 0.25;
+
+                const double edgeScore = Clamp01(inside.mean / 38.0);
+                const double contrastScore = Clamp01(
+                    (inside.mean - ringMean + 5.0) / 24.0
+                );
+                const double densityScore = Clamp01(inside.density / 0.42);
+
+                const double normalizedX =
+                    (static_cast<double>(centerX) / g_width - 0.5) / 0.20;
+                const double normalizedY =
+                    (static_cast<double>(centerY) / g_height - 0.61) / 0.24;
+
+                const double centerScore = std::exp(
+                    -0.5 * (
+                        normalizedX * normalizedX +
+                        normalizedY * normalizedY
+                    )
+                );
+
+                const double score =
+                    0.38 * edgeScore +
+                    0.20 * contrastScore +
+                    0.17 * densityScore +
+                    0.25 * centerScore;
+
+                if (score > bestScore) {
+                    bestScore = score;
+                    best.left = left;
+                    best.top = top;
+                    best.right = left + w;
+                    best.bottom = top + h;
+                    best.score = score;
+                    best.valid = true;
+                }
+            }
+        }
+    }
+
+    // Require temporal consistency before drawing a candidate. This prevents
+    // one-frame noise from looking like a confirmed player detection.
+    if (best.valid && best.score >= 0.50) {
+        if (g_playerCandidate.valid) {
+            const int oldX = (g_playerCandidate.left + g_playerCandidate.right) / 2;
+            const int oldY = (g_playerCandidate.top + g_playerCandidate.bottom) / 2;
+            const int newX = (best.left + best.right) / 2;
+            const int newY = (best.top + best.bottom) / 2;
+
+            const int dx = newX - oldX;
+            const int dy = newY - oldY;
+            const double distance = std::sqrt(
+                static_cast<double>(dx * dx + dy * dy)
+            );
+
+            const int tolerance = std::max(
+                24,
+                (g_playerCandidate.bottom - g_playerCandidate.top) / 3
+            );
+
+            if (distance <= tolerance) {
+                g_playerCandidate.left =
+                    (g_playerCandidate.left * 2 + best.left) / 3;
+                g_playerCandidate.top =
+                    (g_playerCandidate.top * 2 + best.top) / 3;
+                g_playerCandidate.right =
+                    (g_playerCandidate.right * 2 + best.right) / 3;
+                g_playerCandidate.bottom =
+                    (g_playerCandidate.bottom * 2 + best.bottom) / 3;
+                g_playerCandidate.score =
+                    g_playerCandidate.score * 0.55 + best.score * 0.45;
+                ++g_playerCandidateStableFrames;
+            }
+            else {
+                g_playerCandidate = best;
+                g_playerCandidateStableFrames = 1;
+            }
+        }
+        else {
+            g_playerCandidate = best;
+            g_playerCandidateStableFrames = 1;
+        }
+    }
+    else {
+        g_playerCandidate.valid = false;
+        g_playerCandidateStableFrames = 0;
+    }
+
+    g_playerScanMs = static_cast<DWORD>(GetTickCount64() - started);
+    g_lastPlayerScan = GetTickCount64();
+
+    if (!g_tracking) {
+        int yellow = 0;
+        int blue = 0;
+        int green = 0;
+
+        for (const auto& box : g_landmarks) {
+            if (box.kind == 1) ++yellow;
+            else if (box.kind == 2) ++blue;
+            else if (box.kind == 3) ++green;
+        }
+
+        wchar_t status[256]{};
+
+        if (g_playerCandidate.valid && g_playerCandidateStableFrames >= 2) {
+            swprintf_s(
+                status,
+                L"Player candidate? %.2f | stable %d | Y:%d B:%d G:%d | %lu ms",
+                g_playerCandidate.score,
+                g_playerCandidateStableFrames,
+                yellow, blue, green,
+                static_cast<unsigned long>(g_playerScanMs)
+            );
+        }
+        else {
+            swprintf_s(
+                status,
+                L"Searching player region | Y:%d B:%d G:%d | %lu ms | F1/F2 overlays",
+                yellow, blue, green,
+                static_cast<unsigned long>(g_playerScanMs)
+            );
+        }
+
+        SetStatus(status);
+    }
+}
+
+
+static std::filesystem::path GetExecutableDirectory() {
+    wchar_t modulePath[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
+
+    if (length == 0 || length >= MAX_PATH) {
+        return std::filesystem::current_path();
+    }
+
+    return std::filesystem::path(modulePath).parent_path();
+}
+
+static bool InitializeCharacterDetector() {
+    try {
+        const std::filesystem::path modelPath =
+            GetExecutableDirectory() / L"rblx-yolo-cheetah.onnx";
+
+        if (!std::filesystem::exists(modelPath)) {
+            SetStatus(L"Character model is missing beside USoulVision.exe.");
+            return false;
+        }
+
+        SetStatus(L"Loading Roblox character model...");
+
+        g_ortEnv = std::make_unique<Ort::Env>(
+            ORT_LOGGING_LEVEL_WARNING,
+            "USoulVision"
+        );
+
+        Ort::SessionOptions options;
+        options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        options.SetIntraOpNumThreads(2);
+        options.SetInterOpNumThreads(1);
+        options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+
+        g_ortSession = std::make_unique<Ort::Session>(
+            *g_ortEnv,
+            modelPath.c_str(),
+            options
+        );
+
+        if (g_ortSession->GetInputCount() != 1 ||
+            g_ortSession->GetOutputCount() < 1) {
+            g_ortSession.reset();
+            g_ortEnv.reset();
+            SetStatus(L"Character model has an unexpected input/output layout.");
+            return false;
+        }
+
+        const auto inputInfo =
+            g_ortSession->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo();
+        const auto inputShape = inputInfo.GetShape();
+
+        if (inputShape.size() != 4 ||
+            inputShape[1] != 3 ||
+            inputShape[2] != MODEL_INPUT_HEIGHT ||
+            inputShape[3] != MODEL_INPUT_WIDTH) {
+            g_ortSession.reset();
+            g_ortEnv.reset();
+            SetStatus(L"Character model input shape is not the expected 1024x576.");
+            return false;
+        }
+
+        g_detectorFailed = false;
+        g_detectorReady = true;
+        return true;
+    }
+    catch (const Ort::Exception&) {
+        g_ortSession.reset();
+        g_ortEnv.reset();
+        g_detectorReady = false;
+        SetStatus(L"Could not load the ONNX character model/runtime.");
+        return false;
+    }
+    catch (...) {
+        g_ortSession.reset();
+        g_ortEnv.reset();
+        g_detectorReady = false;
+        SetStatus(L"Could not initialize automatic character detection.");
+        return false;
+    }
+}
+
+static void BuildCharacterModelInput(
+    const std::vector<uint8_t>& frame,
+    int sourceWidth,
+    int sourceHeight,
+    std::vector<float>& tensor,
+    float& scale,
+    int& padX,
+    int& padY
+) {
+    constexpr int inputWidth = MODEL_INPUT_WIDTH;
+    constexpr int inputHeight = MODEL_INPUT_HEIGHT;
+    constexpr size_t planeSize =
+        static_cast<size_t>(inputWidth) * inputHeight;
+
+    const float padValue = 114.0f / 255.0f;
+    std::fill(tensor.begin(), tensor.end(), padValue);
+
+    scale = std::min(
+        static_cast<float>(inputWidth) / static_cast<float>(sourceWidth),
+        static_cast<float>(inputHeight) / static_cast<float>(sourceHeight)
+    );
+
+    const int resizedWidth = std::clamp(
+        static_cast<int>(std::round(sourceWidth * scale)),
+        1,
+        inputWidth
+    );
+
+    const int resizedHeight = std::clamp(
+        static_cast<int>(std::round(sourceHeight * scale)),
+        1,
+        inputHeight
+    );
+
+    padX = (inputWidth - resizedWidth) / 2;
+    padY = (inputHeight - resizedHeight) / 2;
+
+    for (int y = 0; y < resizedHeight; ++y) {
+        const float sourceY =
+            std::clamp((static_cast<float>(y) + 0.5f) / scale - 0.5f,
+                       0.0f, static_cast<float>(sourceHeight - 1));
+
+        const int y0 = static_cast<int>(sourceY);
+        const int y1 = std::min(y0 + 1, sourceHeight - 1);
+        const float fy = sourceY - static_cast<float>(y0);
+
+        for (int x = 0; x < resizedWidth; ++x) {
+            const float sourceX =
+                std::clamp((static_cast<float>(x) + 0.5f) / scale - 0.5f,
+                           0.0f, static_cast<float>(sourceWidth - 1));
+
+            const int x0 = static_cast<int>(sourceX);
+            const int x1 = std::min(x0 + 1, sourceWidth - 1);
+            const float fx = sourceX - static_cast<float>(x0);
+
+            const size_t i00 =
+                (static_cast<size_t>(y0) * sourceWidth + x0) * 4;
+            const size_t i10 =
+                (static_cast<size_t>(y0) * sourceWidth + x1) * 4;
+            const size_t i01 =
+                (static_cast<size_t>(y1) * sourceWidth + x0) * 4;
+            const size_t i11 =
+                (static_cast<size_t>(y1) * sourceWidth + x1) * 4;
+
+            const size_t destination =
+                static_cast<size_t>(y + padY) * inputWidth + (x + padX);
+
+            // The capture bitmap is BGRA; YOLO expects RGB in NCHW order.
+            for (int channel = 0; channel < 3; ++channel) {
+                const int sourceChannel = 2 - channel;
+
+                const float p00 = static_cast<float>(frame[i00 + sourceChannel]);
+                const float p10 = static_cast<float>(frame[i10 + sourceChannel]);
+                const float p01 = static_cast<float>(frame[i01 + sourceChannel]);
+                const float p11 = static_cast<float>(frame[i11 + sourceChannel]);
+
+                const float top = p00 + (p10 - p00) * fx;
+                const float bottom = p01 + (p11 - p01) * fx;
+                const float pixel = top + (bottom - top) * fy;
+
+                tensor[static_cast<size_t>(channel) * planeSize + destination] =
+                    pixel / 255.0f;
+            }
+        }
+    }
+}
+
+static std::vector<CharacterDetection> RunCharacterDetector(
+    const std::vector<uint8_t>& frame,
+    int sourceWidth,
+    int sourceHeight
+) {
+    std::vector<CharacterDetection> detections;
+
+    if (!g_ortSession || sourceWidth <= 0 || sourceHeight <= 0) {
+        return detections;
+    }
+
+    const size_t expectedBytes =
+        static_cast<size_t>(sourceWidth) * sourceHeight * 4;
+
+    if (frame.size() != expectedBytes) {
+        return detections;
+    }
+
+    constexpr size_t tensorSize =
+        static_cast<size_t>(3) * MODEL_INPUT_WIDTH * MODEL_INPUT_HEIGHT;
+
+    std::vector<float> inputValues(tensorSize);
+
+    float scale = 1.0f;
+    int padX = 0;
+    int padY = 0;
+
+    BuildCharacterModelInput(
+        frame,
+        sourceWidth,
+        sourceHeight,
+        inputValues,
+        scale,
+        padX,
+        padY
+    );
+
+    const std::array<int64_t, 4> inputShape{
+        1,
+        3,
+        MODEL_INPUT_HEIGHT,
+        MODEL_INPUT_WIDTH
+    };
+
+    Ort::MemoryInfo memoryInfo =
+        Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+
+    Ort::Value inputTensor = Ort::Value::CreateTensor<float>(
+        memoryInfo,
+        inputValues.data(),
+        inputValues.size(),
+        inputShape.data(),
+        inputShape.size()
+    );
+
+    Ort::AllocatorWithDefaultOptions allocator;
+
+    auto inputName = g_ortSession->GetInputNameAllocated(0, allocator);
+    auto outputName = g_ortSession->GetOutputNameAllocated(0, allocator);
+
+    const char* inputNames[] = { inputName.get() };
+    const char* outputNames[] = { outputName.get() };
+
+    auto outputTensors = g_ortSession->Run(
+        Ort::RunOptions{ nullptr },
+        inputNames,
+        &inputTensor,
+        1,
+        outputNames,
+        1
+    );
+
+    if (outputTensors.empty() || !outputTensors[0].IsTensor()) {
+        return detections;
+    }
+
+    const auto outputInfo =
+        outputTensors[0].GetTensorTypeAndShapeInfo();
+    const auto outputShape = outputInfo.GetShape();
+
+    // YOLO26 nms=False output: [1, max_det, 6] with xyxy, confidence, class.
+    if (outputShape.size() != 3 ||
+        outputShape[0] != 1 ||
+        outputShape[2] < 6) {
+        return detections;
+    }
+
+    const size_t rowCount = static_cast<size_t>(outputShape[1]);
+    const size_t rowStride = static_cast<size_t>(outputShape[2]);
+    const float* output = outputTensors[0].GetTensorData<float>();
+
+    detections.reserve(std::min<size_t>(rowCount, 32));
+
+    for (size_t i = 0; i < rowCount; ++i) {
+        const float* row = output + i * rowStride;
+
+        const float score = row[4];
+        const float classId = row[5];
+
+        if (!std::isfinite(score) ||
+            score < MODEL_CONFIDENCE_THRESHOLD ||
+            !std::isfinite(classId) ||
+            static_cast<int>(std::round(classId)) != 0) {
+            continue;
+        }
+
+        const float leftInput = (row[0] - static_cast<float>(padX)) / scale;
+        const float topInput = (row[1] - static_cast<float>(padY)) / scale;
+        const float rightInput = (row[2] - static_cast<float>(padX)) / scale;
+        const float bottomInput = (row[3] - static_cast<float>(padY)) / scale;
+
+        CharacterDetection box{};
+        box.left = std::clamp(static_cast<int>(std::round(leftInput)), 0, sourceWidth - 1);
+        box.top = std::clamp(static_cast<int>(std::round(topInput)), 0, sourceHeight - 1);
+        box.right = std::clamp(static_cast<int>(std::round(rightInput)), 0, sourceWidth - 1);
+        box.bottom = std::clamp(static_cast<int>(std::round(bottomInput)), 0, sourceHeight - 1);
+        box.confidence = score;
+
+        if (box.right - box.left < 4 || box.bottom - box.top < 6) {
+            continue;
+        }
+
+        detections.push_back(box);
+    }
+
+    // In a third-person single-player view, the local avatar is usually the
+    // lower, near-centre character. This is a ranking cue, not a guarantee.
+    int bestIndex = -1;
+    float bestLikelihood = -1.0f;
+
+    for (size_t i = 0; i < detections.size(); ++i) {
+        auto& box = detections[i];
+
+        const float centerX =
+            (static_cast<float>(box.left + box.right) * 0.5f) /
+            static_cast<float>(sourceWidth);
+
+        const float centerY =
+            (static_cast<float>(box.top + box.bottom) * 0.5f) /
+            static_cast<float>(sourceHeight);
+
+        const float heightFraction =
+            static_cast<float>(box.bottom - box.top) /
+            static_cast<float>(sourceHeight);
+
+        const float horizontalScore =
+            1.0f - std::clamp(std::abs(centerX - 0.5f) / 0.42f, 0.0f, 1.0f);
+
+        const float lowerScreenScore =
+            std::clamp((centerY - 0.28f) / 0.58f, 0.0f, 1.0f);
+
+        const float expectedSizeScore =
+            std::exp(-std::abs(heightFraction - 0.16f) / 0.14f);
+
+        box.playerLikelihood =
+            0.45f * horizontalScore +
+            0.35f * lowerScreenScore +
+            0.20f * expectedSizeScore;
+
+        if (box.playerLikelihood > bestLikelihood) {
+            bestLikelihood = box.playerLikelihood;
+            bestIndex = static_cast<int>(i);
+        }
+    }
+
+    if (bestIndex >= 0 && detections[static_cast<size_t>(bestIndex)].playerLikelihood >= 0.30f) {
+        detections[static_cast<size_t>(bestIndex)].likelyLocalPlayer = true;
+    }
+
+    return detections;
+}
+
+static void CharacterDetectorLoop() {
+    uint64_t lastProcessedSequence = 0;
+
+    while (!g_detectorStop.load()) {
+        std::vector<uint8_t> frame;
+        int width = 0;
+        int height = 0;
+        uint64_t sequence = 0;
+
+        {
+            std::unique_lock<std::mutex> lock(g_detectorQueueMutex);
+
+            g_detectorCv.wait(lock, [&] {
+                return g_detectorStop.load() ||
+                    g_detectorQueuedSequence != lastProcessedSequence;
+            });
+
+            if (g_detectorStop.load()) {
+                break;
+            }
+
+            if (g_detectorQueuedSequence == lastProcessedSequence) {
+                continue;
+            }
+
+            frame = g_detectorQueuedFrame;
+            width = g_detectorQueuedWidth;
+            height = g_detectorQueuedHeight;
+            sequence = g_detectorQueuedSequence;
+        }
+
+        if (sequence == lastProcessedSequence) {
+            continue;
+        }
+
+        lastProcessedSequence = sequence;
+
+        const ULONGLONG started = GetTickCount64();
+
+        try {
+            auto result = RunCharacterDetector(frame, width, height);
+            const DWORD elapsed =
+                static_cast<DWORD>(GetTickCount64() - started);
+
+            {
+                std::lock_guard<std::mutex> lock(g_characterResultsMutex);
+                g_characterDetections = std::move(result);
+                g_detectorInferenceMs = elapsed;
+                g_detectorFailed = false;
+            }
+        }
+        catch (...) {
+            std::lock_guard<std::mutex> lock(g_characterResultsMutex);
+            g_detectorFailed = true;
+        }
+    }
+}
+
+static void StartCharacterDetectorWorker() {
+    if (!g_detectorReady.load() || g_detectorThread.joinable()) {
+        return;
+    }
+
+    g_detectorStop = false;
+    g_detectorThread = std::thread(CharacterDetectorLoop);
+}
+
+static void SubmitCharacterFrame() {
+    if (!g_detectorReady.load() ||
+        !g_previewBits ||
+        g_width <= 0 ||
+        g_height <= 0) {
+        return;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+
+    if (now - g_lastDetectorSubmit < MODEL_SUBMIT_INTERVAL_MS) {
+        return;
+    }
+
+    const size_t bytes =
+        static_cast<size_t>(g_width) * g_height * 4;
+
+    std::vector<uint8_t> copy(bytes);
+
+    std::memcpy(
+        copy.data(),
+        g_previewBits,
+        bytes
+    );
+
+    {
+        std::lock_guard<std::mutex> lock(g_detectorQueueMutex);
+        g_detectorQueuedFrame = std::move(copy);
+        g_detectorQueuedWidth = g_width;
+        g_detectorQueuedHeight = g_height;
+        ++g_detectorQueuedSequence;
+    }
+
+    g_lastDetectorSubmit = now;
+    g_detectorCv.notify_one();
+}
+
+static void UpdateCharacterDetectorStatus() {
+    if (!g_detectorReady.load()) {
+        return;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+
+    if (now - g_lastDetectorStatus < 500) {
+        return;
+    }
+
+    g_lastDetectorStatus = now;
+
+    int count = 0;
+    DWORD elapsed = 0;
+    bool failed = false;
+    float localLikelihood = 0.0f;
+    bool localFound = false;
+
+    {
+        std::lock_guard<std::mutex> lock(g_characterResultsMutex);
+
+        count = static_cast<int>(g_characterDetections.size());
+        elapsed = g_detectorInferenceMs;
+        failed = g_detectorFailed;
+
+        for (const auto& box : g_characterDetections) {
+            if (box.likelyLocalPlayer) {
+                localFound = true;
+                localLikelihood = box.playerLikelihood;
+                break;
+            }
+        }
+    }
+
+    wchar_t status[256]{};
+
+    if (failed) {
+        swprintf_s(status, L"Roblox character detector error. No movement is enabled.");
+    }
+    else if (localFound) {
+        swprintf_s(
+            status,
+            L"Roblox vision | %d character(s) | likely player %.2f | inference %lu ms",
+            count,
+            localLikelihood,
+            static_cast<unsigned long>(elapsed)
+        );
+    }
+    else {
+        swprintf_s(
+            status,
+            L"Roblox vision | %d character(s) | player not confirmed | inference %lu ms",
+            count,
+            static_cast<unsigned long>(elapsed)
+        );
+    }
+
+    SetStatus(status);
+}
+
+static void StopCharacterDetector() {
+    g_detectorStop = true;
+    g_detectorCv.notify_all();
+
+    if (g_detectorThread.joinable()) {
+        g_detectorThread.join();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_detectorQueueMutex);
+        g_detectorQueuedFrame.clear();
+        g_detectorQueuedWidth = 0;
+        g_detectorQueuedHeight = 0;
+        g_detectorQueuedSequence = 0;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_characterResultsMutex);
+        g_characterDetections.clear();
+    }
+
+    g_detectorReady = false;
+    g_ortSession.reset();
+    g_ortEnv.reset();
+}
+
 static bool CreateTemplate(
     int x1,
     int y1,
@@ -638,6 +1498,191 @@ static void TrackPlayer() {
     }
 
     SetTrackingStatus();
+}
+
+static uint8_t ClassifyScenePixel(int x, int y) noexcept {
+    if (!g_previewBits || x < 0 || y < 0 || x >= g_width || y >= g_height) {
+        return 0;
+    }
+
+    const auto* pixels = static_cast<const uint8_t*>(g_previewBits);
+    const size_t index = (static_cast<size_t>(y) * g_width + x) * 4;
+
+    const double b = pixels[index + 0] / 255.0;
+    const double g = pixels[index + 1] / 255.0;
+    const double r = pixels[index + 2] / 255.0;
+
+    const double maximum = std::max({ r, g, b });
+    const double minimum = std::min({ r, g, b });
+    const double delta = maximum - minimum;
+
+    if (maximum < 0.30 || delta < 0.12) {
+        return 0;
+    }
+
+    double hue = 0.0;
+    if (delta > 0.0001) {
+        if (maximum == r) {
+            hue = 60.0 * std::fmod((g - b) / delta, 6.0);
+        }
+        else if (maximum == g) {
+            hue = 60.0 * (((b - r) / delta) + 2.0);
+        }
+        else {
+            hue = 60.0 * (((r - g) / delta) + 4.0);
+        }
+    }
+
+    if (hue < 0.0) {
+        hue += 360.0;
+    }
+
+    const double saturation = maximum <= 0.0001 ? 0.0 : delta / maximum;
+
+    if (saturation < 0.36) {
+        return 0;
+    }
+
+    // Broad color families, not exact object recognition:
+    // yellow flowers / yellow objects, blue platforms, green vegetation.
+    if (hue >= 28.0 && hue <= 70.0 && maximum > 0.38) {
+        return 1;
+    }
+    if (hue >= 190.0 && hue <= 260.0 && maximum > 0.25) {
+        return 2;
+    }
+    if (hue >= 75.0 && hue <= 165.0 && maximum > 0.25) {
+        return 3;
+    }
+
+    return 0;
+}
+
+static void ScanSceneLandmarks() {
+    if (!g_frameReady || !g_previewBits || g_width <= 0 || g_height <= 0) {
+        return;
+    }
+
+    const ULONGLONG started = GetTickCount64();
+    const int columns = (g_width + SCENE_SCAN_STEP - 1) / SCENE_SCAN_STEP;
+    const int rows = (g_height + SCENE_SCAN_STEP - 1) / SCENE_SCAN_STEP;
+
+    if (columns <= 0 || rows <= 0) {
+        return;
+    }
+
+    const size_t cellCount = static_cast<size_t>(columns) * rows;
+    std::vector<uint8_t> labels(cellCount, 0);
+    std::vector<uint8_t> visited(cellCount, 0);
+
+    for (int gy = 0; gy < rows; ++gy) {
+        const int py = std::min(g_height - 1, gy * SCENE_SCAN_STEP + SCENE_SCAN_STEP / 2);
+        for (int gx = 0; gx < columns; ++gx) {
+            const int px = std::min(g_width - 1, gx * SCENE_SCAN_STEP + SCENE_SCAN_STEP / 2);
+            labels[static_cast<size_t>(gy) * columns + gx] = ClassifyScenePixel(px, py);
+        }
+    }
+
+    std::vector<int> pending;
+    pending.reserve(2048);
+
+    std::vector<LandmarkBox> found;
+    found.reserve(32);
+
+    const int minimumArea[4] = { 0, 3, 7, 10 };
+    const int maximumArea = static_cast<int>(cellCount * 0.35);
+
+    for (int gy = 0; gy < rows; ++gy) {
+        for (int gx = 0; gx < columns; ++gx) {
+            const size_t seed = static_cast<size_t>(gy) * columns + gx;
+            const uint8_t kind = labels[seed];
+
+            if (kind == 0 || visited[seed]) {
+                continue;
+            }
+
+            pending.clear();
+            pending.push_back(static_cast<int>(seed));
+            visited[seed] = 1;
+
+            int area = 0;
+            int minX = gx;
+            int minY = gy;
+            int maxX = gx;
+            int maxY = gy;
+
+            while (!pending.empty()) {
+                const int current = pending.back();
+                pending.pop_back();
+
+                const int cx = current % columns;
+                const int cy = current / columns;
+
+                ++area;
+                minX = std::min(minX, cx);
+                minY = std::min(minY, cy);
+                maxX = std::max(maxX, cx);
+                maxY = std::max(maxY, cy);
+
+                const int neighbors[4] = {
+                    cx > 0 ? current - 1 : -1,
+                    cx + 1 < columns ? current + 1 : -1,
+                    cy > 0 ? current - columns : -1,
+                    cy + 1 < rows ? current + columns : -1
+                };
+
+                for (int next : neighbors) {
+                    if (next < 0) {
+                        continue;
+                    }
+
+                    const size_t nextIndex = static_cast<size_t>(next);
+                    if (!visited[nextIndex] && labels[nextIndex] == kind) {
+                        visited[nextIndex] = 1;
+                        pending.push_back(next);
+                    }
+                }
+            }
+
+            if (area < minimumArea[kind] || area > maximumArea) {
+                continue;
+            }
+
+            LandmarkBox box{};
+            box.left = minX * SCENE_SCAN_STEP;
+            box.top = minY * SCENE_SCAN_STEP;
+            box.right = std::min(g_width, (maxX + 1) * SCENE_SCAN_STEP);
+            box.bottom = std::min(g_height, (maxY + 1) * SCENE_SCAN_STEP);
+            box.kind = kind;
+            box.area = area;
+            found.push_back(box);
+        }
+    }
+
+    // Keep only a few largest regions per color to avoid clutter from HUD pixels.
+    std::stable_sort(found.begin(), found.end(),
+        [](const LandmarkBox& a, const LandmarkBox& b) {
+            if (a.kind != b.kind) {
+                return a.kind < b.kind;
+            }
+            return a.area > b.area;
+        });
+
+    g_landmarks.clear();
+    int kept[4] = { 0, 0, 0, 0 };
+
+    for (const auto& box : found) {
+        if (box.kind < 1 || box.kind > 3 || kept[box.kind] >= 6) {
+            continue;
+        }
+
+        g_landmarks.push_back(box);
+        ++kept[box.kind];
+    }
+
+    g_sceneScanMs = static_cast<DWORD>(GetTickCount64() - started);
+    g_lastSceneScan = GetTickCount64();
+
 }
 
 static PreviewRect GetPreviewRect(HWND hwnd) {
@@ -844,14 +1889,20 @@ static void PollCapture(HWND window) {
 
         g_frameReady = true;
 
-        if (g_tracking && !g_selecting) {
-            TrackPlayer();
+        if (g_showLandmarks && GetTickCount64() - g_lastSceneScan >= 150) {
+            ScanSceneLandmarks();
         }
 
-        if (!g_tracking && !g_selecting) {
-            SetStatus(
-                L"Capture active. Drag a rectangle around your character."
-            );
+        if (g_showPlayerCandidate &&
+            GetTickCount64() - g_lastPlayerScan >= PLAYER_SCAN_INTERVAL_MS) {
+            ScanPlayerCandidate();
+        }
+
+        SubmitCharacterFrame();
+        UpdateCharacterDetectorStatus();
+
+        if (g_tracking && !g_selecting) {
+            TrackPlayer();
         }
 
         InvalidateRect(window, nullptr, FALSE);
@@ -1002,6 +2053,145 @@ static void DrawTrackingOverlay(
     }
 }
 
+static void DrawLandmarkOverlay(HWND hwnd, HDC hdc) {
+    if (!g_showLandmarks) {
+        return;
+    }
+
+    const int colors[4] = {
+        RGB(255, 255, 255),
+        RGB(255, 215, 40),
+        RGB(70, 160, 255),
+        RGB(70, 220, 120)
+    };
+
+    const wchar_t* labels[4] = {
+        L"",
+        L"YELLOW",
+        L"BLUE",
+        L"GREEN"
+    };
+
+    const int oldMode = SetBkMode(hdc, TRANSPARENT);
+
+    for (const auto& box : g_landmarks) {
+        if (box.kind < 1 || box.kind > 3) {
+            continue;
+        }
+
+        int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        ImageToClient(hwnd, box.left, box.top, x1, y1);
+        ImageToClient(hwnd, box.right, box.bottom, x2, y2);
+
+        HPEN pen = CreatePen(PS_SOLID, 2, colors[box.kind]);
+        HGDIOBJ oldPen = SelectObject(hdc, pen);
+        HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+
+        Rectangle(hdc, x1, y1, x2, y2);
+
+        SelectObject(hdc, oldBrush);
+        SelectObject(hdc, oldPen);
+        DeleteObject(pen);
+
+        SetTextColor(hdc, colors[box.kind]);
+        TextOutW(hdc, x1 + 2, std::max(0, y1 - 16), labels[box.kind],
+            static_cast<int>(wcslen(labels[box.kind])));
+    }
+
+    SetBkMode(hdc, oldMode);
+}
+
+static void DrawPlayerCandidateOverlay(HWND hwnd, HDC hdc) {
+    if (!g_showPlayerCandidate ||
+        !g_playerCandidate.valid ||
+        g_playerCandidateStableFrames < 2 ||
+        g_playerCandidate.score < 0.50) {
+        return;
+    }
+
+    int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    ImageToClient(hwnd, g_playerCandidate.left, g_playerCandidate.top, x1, y1);
+    ImageToClient(hwnd, g_playerCandidate.right, g_playerCandidate.bottom, x2, y2);
+
+    HPEN pen = CreatePen(PS_SOLID, 3, RGB(255, 150, 35));
+    HGDIOBJ oldPen = SelectObject(hdc, pen);
+    HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+
+    Rectangle(hdc, x1, y1, x2, y2);
+
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(pen);
+
+    wchar_t label[128]{};
+    swprintf_s(label, L"PLAYER CANDIDATE? %.2f", g_playerCandidate.score);
+
+    const int oldMode = SetBkMode(hdc, TRANSPARENT);
+    const COLORREF oldColor = SetTextColor(hdc, RGB(255, 170, 70));
+    TextOutW(hdc, x1 + 2, std::max(0, y1 - 18), label,
+        static_cast<int>(wcslen(label)));
+    SetTextColor(hdc, oldColor);
+    SetBkMode(hdc, oldMode);
+}
+
+
+static void DrawCharacterDetections(HWND hwnd, HDC hdc) {
+    if (!g_detectorReady.load() || !g_frameReady) {
+        return;
+    }
+
+    std::vector<CharacterDetection> detections;
+
+    {
+        std::lock_guard<std::mutex> lock(g_characterResultsMutex);
+        detections = g_characterDetections;
+    }
+
+    for (const auto& box : detections) {
+        int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+
+        ImageToClient(hwnd, box.left, box.top, x1, y1);
+        ImageToClient(hwnd, box.right, box.bottom, x2, y2);
+
+        const COLORREF color = box.likelyLocalPlayer
+            ? RGB(40, 245, 90)
+            : RGB(50, 190, 255);
+
+        HPEN pen = CreatePen(PS_SOLID, box.likelyLocalPlayer ? 3 : 2, color);
+        HGDIOBJ oldPen = SelectObject(hdc, pen);
+        HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+
+        Rectangle(hdc, x1, y1, x2, y2);
+
+        SelectObject(hdc, oldBrush);
+        SelectObject(hdc, oldPen);
+        DeleteObject(pen);
+
+        wchar_t label[96]{};
+
+        if (box.likelyLocalPlayer) {
+            swprintf_s(label, L"LIKELY PLAYER? %.2f", box.confidence);
+        }
+        else {
+            swprintf_s(label, L"CHARACTER %.2f", box.confidence);
+        }
+
+        const int oldMode = SetBkMode(hdc, TRANSPARENT);
+        const COLORREF oldColor = SetTextColor(hdc, color);
+
+        TextOutW(
+            hdc,
+            x1 + 2,
+            std::max(0, y1 - 18),
+            label,
+            static_cast<int>(wcslen(label))
+        );
+
+        SetTextColor(hdc, oldColor);
+        SetBkMode(hdc, oldMode);
+    }
+}
+
 static void PaintPreview(
     HWND hwnd,
     HDC hdc
@@ -1059,6 +2249,9 @@ static void PaintPreview(
         DeleteDC(mem);
 
         DrawTrackingOverlay(hwnd, hdc);
+        DrawCharacterDetections(hwnd, hdc);
+        DrawLandmarkOverlay(hwnd, hdc);
+        DrawPlayerCandidateOverlay(hwnd, hdc);
     }
     else {
         SetBkMode(hdc, TRANSPARENT);
@@ -1213,6 +2406,18 @@ LRESULT CALLBACK WindowProc(
         return 0;
 
     case WM_KEYDOWN:
+        if (wp == VK_F2) {
+            g_showPlayerCandidate = !g_showPlayerCandidate;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
+        if (wp == VK_F1) {
+            g_showLandmarks = !g_showLandmarks;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
         if (wp == VK_ESCAPE) {
             ClearTracking();
 
@@ -1244,6 +2449,7 @@ LRESULT CALLBACK WindowProc(
     case WM_DESTROY:
         KillTimer(hwnd, 1);
 
+        StopCharacterDetector();
         StopCapture();
 
         if (g_d3dContext) {
@@ -1300,7 +2506,7 @@ int WINAPI wWinMain(
 
     wc.lpfnWndProc = WindowProc;
     wc.hInstance = instance;
-    wc.lpszClassName = L"USoulVisionStage3";
+    wc.lpszClassName = L"USoulVisionAutoVision";
 
     wc.hCursor = LoadCursorW(
         nullptr,
@@ -1316,8 +2522,8 @@ int WINAPI wWinMain(
     }
 
     HWND hwnd = CreateWindowW(
-        L"USoulVisionStage3",
-        L"USoul Vision - Stage 3 Player Tracking",
+        L"USoulVisionAutoVision",
+        L"USoul Vision - Automatic Roblox Character Vision",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -1336,6 +2542,11 @@ int WINAPI wWinMain(
 
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
+
+    if (InitializeCharacterDetector()) {
+        StartCharacterDetectorWorker();
+        SetStatus(L"Roblox character model loaded. Waiting for a captured game frame...");
+    }
 
     MSG msg{};
 
