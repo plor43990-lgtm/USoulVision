@@ -288,6 +288,8 @@ static bool HasHudWordOrPlural(const std::wstring& text, const wchar_t* word) {
     return HasHudWord(text, plural.c_str());
 }
 
+static std::vector<uint64_t> ExtractHudNumbers(const std::wstring& text);
+
 static bool HasNumberedHudLabel(const std::wstring& text, const wchar_t* label, uint64_t maxValue) {
     if (!HasHudWord(text, label)) return false;
     const auto numbers = ExtractHudNumbers(text);
@@ -420,11 +422,11 @@ static std::vector<HudSignal> ParseHudSignals(
             kind = HudSignalKind::LoadoutSlot;
             recognized = true;
         }
-        else if (HasHudWord(upper, L"WEAPON")) {
+        else if (HasHudWordOrPlural(upper, L"WEAPON")) {
             kind = HudSignalKind::WeaponSlot;
             recognized = true;
         }
-        else if (HasHudWord(upper, L"ARMOR") || HasHudWord(upper, L"ARMOUR")) {
+        else if (HasHudWordOrPlural(upper, L"ARMOR") || HasHudWordOrPlural(upper, L"ARMOUR")) {
             kind = HudSignalKind::ArmorSlot;
             recognized = true;
         }
