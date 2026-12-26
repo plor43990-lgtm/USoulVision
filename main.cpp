@@ -123,7 +123,6 @@ static DWORD g_playerScanMs = 0;
 static int g_playerCandidateStableFrames = 0;
 static bool g_showPlayerCandidate = false;
 static constexpr int PLAYER_SCAN_INTERVAL_MS = 350;
-static constexpr int PLAYER_SCAN_INTERVAL_MS = 350;
 
 // Roblox-specific character detector (YOLO26n Cheetah exported to ONNX).
 static constexpr int MODEL_INPUT_WIDTH = 1024;
