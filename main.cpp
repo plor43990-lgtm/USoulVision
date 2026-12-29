@@ -186,6 +186,8 @@ struct OcrOverlayLine {
     int right = 0;
     int bottom = 0;
     std::wstring text;
+    float redPixelRatio = 0.0f;
+    bool redTextCandidate = false;
 };
 
 static std::mutex g_ocrQueueMutex;
@@ -249,6 +251,7 @@ struct HudSignal {
     ULONGLONG lastSeen = 0;
     std::wstring sourceText;
     ConsumableProfileKind consumableProfile = ConsumableProfileKind::Unknown;
+    bool inferredCooldownByColor = false;
 };
 
 // A loadout snapshot groups OCR rows into sections. It never clicks or changes
@@ -1068,6 +1071,10 @@ static std::vector<HudSignal> ParseHudSignals(
             kind = HudSignalKind::Cooldown;
             recognized = true;
         }
+        else if (IsKnownConsumableName(upper) && line.redTextCandidate) {
+            kind = HudSignalKind::Cooldown;
+            recognized = true;
+        }
         else if (HasHudWord(upper, L"BUFF") || HasHudWord(upper, L"BOOST")) {
             kind = HudSignalKind::Buff;
             recognized = true;
@@ -1144,6 +1151,8 @@ static std::vector<HudSignal> ParseHudSignals(
                 signal.consumableProfile = profile->kind;
             }
         }
+        signal.inferredCooldownByColor =
+            kind == HudSignalKind::Cooldown && line.redTextCandidate;
 
         if (!numbers.empty()) {
             signal.primary = numbers[0];
@@ -1218,7 +1227,11 @@ static std::wstring HudSignalLabel(const HudSignal& signal) {
     case HudSignalKind::Hp: name = L"HP CANDIDATE"; break;
     case HudSignalKind::Level: name = L"LEVEL"; break;
     case HudSignalKind::Tp: name = L"TP"; break;
-    case HudSignalKind::Cooldown: name = L"COOLDOWN"; break;
+    case HudSignalKind::Cooldown:
+        name = signal.inferredCooldownByColor
+            ? L"COOLDOWN? RED ITEM TEXT"
+            : L"COOLDOWN";
+        break;
     case HudSignalKind::Buff: name = L"BUFF TEXT"; break;
     case HudSignalKind::Consumable: name = L"FOOD / ITEM"; break;
     case HudSignalKind::Loadout: name = L"LOADOUT MENU"; break;
@@ -1566,6 +1579,37 @@ static void OcrWorker() {
                     }
 
                     if (item.right > item.left && item.bottom > item.top) {
+                        size_t redSamples = 0;
+                        size_t totalSamples = 0;
+
+                        // Sample the OCR word-box pixels from this exact frame.
+                        // Red item labels are a candidate cooldown signal in
+                        // this game's HUD; the text label is retained for review.
+                        for (int sy = item.top; sy < item.bottom; sy += 2) {
+                            for (int sx = item.left; sx < item.right; sx += 2) {
+                                const size_t pixelOffset =
+                                    (static_cast<size_t>(sy) * static_cast<size_t>(width) +
+                                     static_cast<size_t>(sx)) * 4;
+                                if (pixelOffset + 2 >= pixels.size()) continue;
+
+                                const int blue = pixels[pixelOffset + 0];
+                                const int green = pixels[pixelOffset + 1];
+                                const int red = pixels[pixelOffset + 2];
+
+                                ++totalSamples;
+                                if (red >= 135 && red > green + 45 && red > blue + 45) {
+                                    ++redSamples;
+                                }
+                            }
+                        }
+
+                        if (totalSamples > 0) {
+                            item.redPixelRatio = static_cast<float>(redSamples) /
+                                static_cast<float>(totalSamples);
+                            item.redTextCandidate =
+                                totalSamples >= 6 && item.redPixelRatio >= 0.16f;
+                        }
+
                         lines.push_back(std::move(item));
                     }
 
@@ -3547,7 +3591,9 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
             ? RGB(140, 215, 255)
             : (loadoutRow
                 ? LoadoutRowColor(loadoutRow->kind)
-                : (signal ? HudSignalColor(signal->kind) : RGB(255, 190, 40)));
+                : (signal
+                    ? HudSignalColor(signal->kind)
+                    : (line.redTextCandidate ? RGB(255, 95, 95) : RGB(255, 190, 40))));
 
         HPEN pen = CreatePen(PS_DOT, signal ? 2 : 1, color);
         HGDIOBJ oldPen = SelectObject(hdc, pen);
@@ -3561,6 +3607,9 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         SetTextColor(hdc, color);
 
         std::wstring displayText;
+        if (line.redTextCandidate && !signal) {
+            displayText = L"RED TEXT? ";
+        }
         if (keybind) {
             displayText = KeybindLabel(*keybind);
             displayText += L" | ";
