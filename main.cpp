@@ -450,15 +450,8 @@ static std::vector<LoadoutRow> ParseLoadoutRows(
         LoadoutRow row{};
         bool recognized = true;
 
-        if (IsLoadoutMenuHeading(upper)) {
+        if (HasHudWordOrPlural(upper, L"LOADOUT")) {
             row.kind = LoadoutRowKind::MenuTitle;
-        }
-        else if (HasHudWordOrPlural(upper, L"WEAPON")) {
-            row.kind = LoadoutRowKind::WeaponSection;
-        }
-        else if (HasHudWordOrPlural(upper, L"ARMOR") ||
-            HasHudWordOrPlural(upper, L"ARMOUR")) {
-            row.kind = LoadoutRowKind::ArmorSection;
         }
         else if (HasHudPhrase(upper, L"ITEM SET")) {
             row.kind = LoadoutRowKind::ItemSetSection;
@@ -466,6 +459,17 @@ static std::vector<LoadoutRow> ParseLoadoutRows(
         else if (HasHudPhrase(upper, L"ARMOR SET") ||
             HasHudPhrase(upper, L"ARMOUR SET")) {
             row.kind = LoadoutRowKind::ArmorSetSection;
+        }
+        else if (HasHudWordOrPlural(upper, L"WEAPON")) {
+            row.kind = (upper.size() > 14 || upper.find(L':') != std::wstring::npos)
+                ? LoadoutRowKind::WeaponEntryCandidate
+                : LoadoutRowKind::WeaponSection;
+        }
+        else if (HasHudWordOrPlural(upper, L"ARMOR") ||
+            HasHudWordOrPlural(upper, L"ARMOUR")) {
+            row.kind = (upper.size() > 14 || upper.find(L':') != std::wstring::npos)
+                ? LoadoutRowKind::ArmorEntryCandidate
+                : LoadoutRowKind::ArmorSection;
         }
         else if (HasNumberedHudLabel(upper, L"SET", 5) ||
             HasNumberedHudLabel(upper, L"SLOT", 5)) {
