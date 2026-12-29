@@ -722,6 +722,27 @@ static std::wstring ExtractTrailingKeyToken(const std::wstring& source) {
     return key;
 }
 
+static std::wstring ExtractStandaloneKeyToken(const std::wstring& source) {
+    const std::wstring key = ExtractTrailingKeyToken(source);
+    if (key.empty()) return L"";
+
+    std::wstring compactSource;
+    const std::wstring upper = UpperAscii(source);
+    for (const wchar_t ch : upper) {
+        if (ch != L' ' && ch != L'\t' && ch != L':' &&
+            ch != L'-' && ch != L'_' && ch != L'[' &&
+            ch != L']' && ch != L'(' && ch != L')') {
+            compactSource.push_back(ch);
+        }
+    }
+
+    std::wstring compactKey;
+    for (const wchar_t ch : key) {
+        if (ch != L' ') compactKey.push_back(ch);
+    }
+    return compactSource == compactKey ? key : L"";
+}
+
 static KeybindSnapshot ParseKeybindSnapshot(
     const std::vector<OcrOverlayLine>& lines,
     const KeybindSnapshot& previous
@@ -773,7 +794,39 @@ static KeybindSnapshot ParseKeybindSnapshot(
 
         if (!actionRecognized) continue;
 
-        const std::wstring key = ExtractTrailingKeyToken(line.text);
+        std::wstring key = ExtractTrailingKeyToken(line.text);
+
+        // Some menu layouts render the action label and key button as two
+        // separate OCR boxes. Pair only a standalone key token on the same
+        // visual row and to the right of the action label.
+        if (key.empty()) {
+            const int actionCenterX = (line.left + line.right) / 2;
+            const int actionCenterY = (line.top + line.bottom) / 2;
+            int bestScore = INT_MAX;
+
+            for (const auto& candidateLine : lines) {
+                if (&candidateLine == &line) continue;
+                const std::wstring candidateKey =
+                    ExtractStandaloneKeyToken(candidateLine.text);
+                if (candidateKey.empty()) continue;
+
+                const int keyCenterX =
+                    (candidateLine.left + candidateLine.right) / 2;
+                const int keyCenterY =
+                    (candidateLine.top + candidateLine.bottom) / 2;
+                const int dx = keyCenterX - actionCenterX;
+                const int dy = std::abs(keyCenterY - actionCenterY);
+
+                if (dx < -12 || dx > 500 || dy > 30) continue;
+
+                const int score = dy * 10 + dx / 4;
+                if (score < bestScore) {
+                    bestScore = score;
+                    key = candidateKey;
+                }
+            }
+        }
+
         if (key.empty()) continue;
 
         KeybindBinding binding{};
