@@ -242,6 +242,40 @@ struct HudSignal {
     std::wstring sourceText;
 };
 
+// A loadout snapshot groups OCR rows into sections. It never clicks or changes
+// equipment; it only records what the menu visibly presents.
+enum class LoadoutRowKind : int {
+    MenuTitle = 0,
+    WeaponSection,
+    ArmorSection,
+    ItemSetSection,
+    ArmorSetSection,
+    SetSelector,
+    EquippedMarker,
+    EmptyMarker,
+    WeaponEntryCandidate,
+    ArmorEntryCandidate,
+    UnknownEntryCandidate
+};
+
+struct LoadoutRow {
+    LoadoutRowKind kind = LoadoutRowKind::UnknownEntryCandidate;
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    int setNumber = 0;
+    int stableFrames = 1;
+    ULONGLONG lastSeen = 0;
+    std::wstring text;
+};
+
+struct LoadoutSnapshot {
+    bool visible = false;
+    ULONGLONG lastSeen = 0;
+    std::vector<LoadoutRow> rows;
+};
+
 static bool IsAsciiWordChar(wchar_t ch) {
     return (ch >= L'A' && ch <= L'Z') ||
         (ch >= L'0' && ch <= L'9');
@@ -294,6 +328,22 @@ static bool HasNumberedHudLabel(const std::wstring& text, const wchar_t* label, 
     if (!HasHudWord(text, label)) return false;
     const auto numbers = ExtractHudNumbers(text);
     return !numbers.empty() && numbers.front() >= 1 && numbers.front() <= maxValue;
+}
+
+static bool IsHudOnlyText(const std::wstring& text) {
+    return HasHudWord(text, L"HP") ||
+        HasHudPhrase(text, L"HEALTH") ||
+        HasHudWord(text, L"LV") ||
+        HasHudPhrase(text, L"LEVEL") ||
+        HasHudWord(text, L"TP") ||
+        HasHudPhrase(text, L"COOLDOWN") ||
+        HasHudPhrase(text, L"COOL DOWN") ||
+        HasHudWord(text, L"BUFF") ||
+        HasHudWord(text, L"BOOST") ||
+        HasHudWord(text, L"KEYBINDS") ||
+        HasHudWord(text, L"SETTINGS") ||
+        HasHudWord(text, L"CLOSE") ||
+        HasHudWord(text, L"BACK");
 }
 
 static bool IsKnownConsumableName(const std::wstring& text) {
@@ -365,6 +415,222 @@ static std::vector<uint64_t> ExtractHudNumbers(const std::wstring& text) {
     }
 
     return values;
+}
+
+static bool IsLoadoutMenuHeading(const std::wstring& text) {
+    const std::wstring upper = UpperAscii(text);
+    return HasHudWordOrPlural(upper, L"LOADOUT") ||
+        HasHudPhrase(upper, L"ITEM SET") ||
+        HasHudPhrase(upper, L"ARMOR SET") ||
+        HasHudPhrase(upper, L"ARMOUR SET");
+}
+
+static std::vector<LoadoutRow> ParseLoadoutRows(
+    const std::vector<OcrOverlayLine>& lines,
+    const LoadoutSnapshot& previous,
+    bool& menuVisible
+) {
+    menuVisible = false;
+    for (const auto& line : lines) {
+        if (IsLoadoutMenuHeading(line.text)) {
+            menuVisible = true;
+            break;
+        }
+    }
+
+    std::vector<LoadoutRow> rows;
+    if (!menuVisible) {
+        return rows;
+    }
+
+    rows.reserve(std::min<size_t>(lines.size(), 36));
+
+    for (const auto& line : lines) {
+        const std::wstring upper = UpperAscii(line.text);
+        LoadoutRow row{};
+        bool recognized = true;
+
+        if (IsLoadoutMenuHeading(upper)) {
+            row.kind = LoadoutRowKind::MenuTitle;
+        }
+        else if (HasHudWordOrPlural(upper, L"WEAPON")) {
+            row.kind = LoadoutRowKind::WeaponSection;
+        }
+        else if (HasHudWordOrPlural(upper, L"ARMOR") ||
+            HasHudWordOrPlural(upper, L"ARMOUR")) {
+            row.kind = LoadoutRowKind::ArmorSection;
+        }
+        else if (HasHudPhrase(upper, L"ITEM SET")) {
+            row.kind = LoadoutRowKind::ItemSetSection;
+        }
+        else if (HasHudPhrase(upper, L"ARMOR SET") ||
+            HasHudPhrase(upper, L"ARMOUR SET")) {
+            row.kind = LoadoutRowKind::ArmorSetSection;
+        }
+        else if (HasNumberedHudLabel(upper, L"SET", 5) ||
+            HasNumberedHudLabel(upper, L"SLOT", 5)) {
+            row.kind = LoadoutRowKind::SetSelector;
+            const auto numbers = ExtractHudNumbers(line.text);
+            if (!numbers.empty()) {
+                row.setNumber = static_cast<int>(numbers.front());
+            }
+        }
+        else if (HasHudWord(upper, L"EQUIPPED") ||
+            HasHudWord(upper, L"ACTIVE") ||
+            HasHudWord(upper, L"SELECTED")) {
+            row.kind = LoadoutRowKind::EquippedMarker;
+        }
+        else if (HasHudWord(upper, L"EMPTY") ||
+            HasHudWord(upper, L"NONE")) {
+            row.kind = LoadoutRowKind::EmptyMarker;
+        }
+        else if (IsHudOnlyText(upper)) {
+            recognized = false;
+        }
+        else if (HasHudWord(upper, L"MENU") ||
+            HasHudWord(upper, L"INVENTORY") ||
+            HasHudWord(upper, L"BACKPACK")) {
+            recognized = false;
+        }
+        else {
+            // Do not assume every OCR string is an item name. It remains a
+            // candidate and is associated with a section only by proximity.
+            row.kind = LoadoutRowKind::UnknownEntryCandidate;
+        }
+
+        if (!recognized) {
+            continue;
+        }
+
+        row.left = line.left;
+        row.top = line.top;
+        row.right = line.right;
+        row.bottom = line.bottom;
+        row.lastSeen = GetTickCount64();
+        row.text = line.text;
+        rows.push_back(std::move(row));
+
+        if (rows.size() >= 36) {
+            break;
+        }
+    }
+
+    // Associate plain text rows with the closest section heading above them,
+    // constrained to a nearby screen column to avoid cross-column guessing.
+    for (auto& row : rows) {
+        if (row.kind != LoadoutRowKind::UnknownEntryCandidate) {
+            continue;
+        }
+
+        const int rowCenterX = (row.left + row.right) / 2;
+        int bestScore = INT_MAX;
+        LoadoutRowKind bestKind = LoadoutRowKind::UnknownEntryCandidate;
+
+        for (const auto& section : rows) {
+            if (section.kind != LoadoutRowKind::WeaponSection &&
+                section.kind != LoadoutRowKind::ArmorSection) {
+                continue;
+            }
+
+            const int sectionCenterX = (section.left + section.right) / 2;
+            const int dx = std::abs(rowCenterX - sectionCenterX);
+            const int dy = row.top - section.bottom;
+
+            if (dx > 260 || dy < -12 || dy > 190) {
+                continue;
+            }
+
+            const int score = dy + dx / 3;
+            if (score < bestScore) {
+                bestScore = score;
+                bestKind = section.kind == LoadoutRowKind::WeaponSection
+                    ? LoadoutRowKind::WeaponEntryCandidate
+                    : LoadoutRowKind::ArmorEntryCandidate;
+            }
+        }
+
+        row.kind = bestKind;
+    }
+
+    // A row is stable only when the same text and category reappear near the
+    // same location. This prevents a transient OCR misread becoming a profile.
+    for (auto& row : rows) {
+        for (const auto& old : previous.rows) {
+            if (old.kind != row.kind ||
+                UpperAscii(old.text) != UpperAscii(row.text) ||
+                GetTickCount64() - old.lastSeen > 5000) {
+                continue;
+            }
+
+            const int oldX = (old.left + old.right) / 2;
+            const int oldY = (old.top + old.bottom) / 2;
+            const int newX = (row.left + row.right) / 2;
+            const int newY = (row.top + row.bottom) / 2;
+
+            if (std::abs(oldX - newX) <= 90 &&
+                std::abs(oldY - newY) <= 45) {
+                row.stableFrames = std::min(old.stableFrames + 1, 99);
+                break;
+            }
+        }
+    }
+
+    return rows;
+}
+
+static COLORREF LoadoutRowColor(LoadoutRowKind kind) {
+    switch (kind) {
+    case LoadoutRowKind::MenuTitle: return RGB(205, 175, 255);
+    case LoadoutRowKind::WeaponSection: return RGB(95, 190, 255);
+    case LoadoutRowKind::ArmorSection: return RGB(255, 170, 115);
+    case LoadoutRowKind::ItemSetSection: return RGB(160, 205, 255);
+    case LoadoutRowKind::ArmorSetSection: return RGB(255, 190, 145);
+    case LoadoutRowKind::SetSelector: return RGB(200, 165, 255);
+    case LoadoutRowKind::EquippedMarker: return RGB(100, 235, 140);
+    case LoadoutRowKind::EmptyMarker: return RGB(165, 165, 165);
+    case LoadoutRowKind::WeaponEntryCandidate: return RGB(100, 195, 255);
+    case LoadoutRowKind::ArmorEntryCandidate: return RGB(255, 180, 125);
+    default: return RGB(235, 220, 125);
+    }
+}
+
+static std::wstring LoadoutRowLabel(const LoadoutRow& row) {
+    const wchar_t* label = L"MENU TEXT?";
+    switch (row.kind) {
+    case LoadoutRowKind::MenuTitle: label = L"LOADOUT"; break;
+    case LoadoutRowKind::WeaponSection: label = L"WEAPON SECTION"; break;
+    case LoadoutRowKind::ArmorSection: label = L"ARMOR SECTION"; break;
+    case LoadoutRowKind::ItemSetSection: label = L"ITEM SET"; break;
+    case LoadoutRowKind::ArmorSetSection: label = L"ARMOR SET"; break;
+    case LoadoutRowKind::SetSelector: label = L"SET SELECTOR"; break;
+    case LoadoutRowKind::EquippedMarker: label = L"ACTIVE MARKER"; break;
+    case LoadoutRowKind::EmptyMarker: label = L"EMPTY MARKER"; break;
+    case LoadoutRowKind::WeaponEntryCandidate: label = L"WEAPON ITEM?"; break;
+    case LoadoutRowKind::ArmorEntryCandidate: label = L"ARMOR ITEM?"; break;
+    }
+    std::wstring result(label);
+    if (row.setNumber > 0) {
+        result += L" #";
+        result += std::to_wstring(row.setNumber);
+    }
+    if (row.stableFrames >= 2) {
+        result += L" [stable]";
+    }
+    return result;
+}
+
+static const LoadoutRow* FindLoadoutRowForLine(
+    const OcrOverlayLine& line,
+    const std::vector<LoadoutRow>& rows
+) {
+    for (const auto& row : rows) {
+        if (row.left == line.left && row.top == line.top &&
+            row.right == line.right && row.bottom == line.bottom &&
+            UpperAscii(row.text) == UpperAscii(line.text)) {
+            return &row;
+        }
+    }
+    return nullptr;
 }
 
 static std::vector<HudSignal> ParseHudSignals(
@@ -576,6 +842,7 @@ static std::wstring HudSignalLabel(const HudSignal& signal) {
 
 
 static std::vector<HudSignal> g_hudSignals;
+static LoadoutSnapshot g_loadoutSnapshot;
 
 struct PreviewRect {
     int left;
@@ -797,6 +1064,14 @@ static void OcrWorker() {
                 {
                     std::lock_guard<std::mutex> lock(g_ocrResultsMutex);
                     g_hudSignals = ParseHudSignals(lines, g_hudSignals);
+                    g_loadoutSnapshot.rows = ParseLoadoutRows(
+                        lines,
+                        g_loadoutSnapshot,
+                        g_loadoutSnapshot.visible
+                    );
+                    if (g_loadoutSnapshot.visible) {
+                        g_loadoutSnapshot.lastSeen = GetTickCount64();
+                    }
                     g_ocrLines = std::move(lines);
                     g_ocrLastResult = GetTickCount64();
                     g_ocrLastMs = elapsed;
@@ -2557,6 +2832,7 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
 
     std::vector<OcrOverlayLine> lines;
     std::vector<HudSignal> signals;
+    LoadoutSnapshot loadoutSnapshot;
     ULONGLONG lastResult = 0;
     DWORD lastMs = 0;
     int imageWidth = 0;
@@ -2566,6 +2842,7 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         std::lock_guard<std::mutex> lock(g_ocrResultsMutex);
         lines = g_ocrLines;
         signals = g_hudSignals;
+        loadoutSnapshot = g_loadoutSnapshot;
         lastResult = g_ocrLastResult;
         lastMs = g_ocrLastMs;
         imageWidth = g_ocrImageWidth;
@@ -2587,6 +2864,22 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
     size_t armorSlotCount = 0;
     size_t equippedCount = 0;
     size_t emptySlotCount = 0;
+    size_t weaponEntryCount = 0;
+    size_t armorEntryCount = 0;
+    size_t genericEntryCount = 0;
+    size_t stableEntryCount = 0;
+
+    for (const auto& row : loadoutSnapshot.rows) {
+        if (row.kind == LoadoutRowKind::WeaponEntryCandidate) ++weaponEntryCount;
+        else if (row.kind == LoadoutRowKind::ArmorEntryCandidate) ++armorEntryCount;
+        else if (row.kind == LoadoutRowKind::UnknownEntryCandidate) ++genericEntryCount;
+        if (row.stableFrames >= 2 &&
+            (row.kind == LoadoutRowKind::WeaponEntryCandidate ||
+             row.kind == LoadoutRowKind::ArmorEntryCandidate ||
+             row.kind == LoadoutRowKind::UnknownEntryCandidate)) {
+            ++stableEntryCount;
+        }
+    }
 
     for (const auto& signal : signals) {
         switch (signal.kind) {
@@ -2659,6 +2952,24 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
     SetTextColor(hdc, oldColor);
     SetBkMode(hdc, oldMode);
 
+    if (loadoutSnapshot.visible &&
+        GetTickCount64() - loadoutSnapshot.lastSeen <= 6000) {
+        wchar_t loadoutInfo[220]{};
+        swprintf_s(
+            loadoutInfo,
+            L"LOADOUT SCAN: %zu rows | weapon candidates %zu | armor candidates %zu | other %zu | stable %zu",
+            loadoutSnapshot.rows.size(),
+            weaponEntryCount,
+            armorEntryCount,
+            genericEntryCount,
+            stableEntryCount
+        );
+        const COLORREF previousColor = SetTextColor(hdc, RGB(205, 175, 255));
+        TextOutW(hdc, preview.left + 8, preview.top + 27,
+            loadoutInfo, static_cast<int>(wcslen(loadoutInfo)));
+        SetTextColor(hdc, previousColor);
+    }
+
     if (lastResult == 0 ||
         GetTickCount64() - lastResult > 6000 ||
         imageWidth != g_width ||
@@ -2675,9 +2986,10 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         ImageToClient(hwnd, line.right, line.bottom, x2, y2);
 
         const HudSignal* signal = FindHudSignalForLine(line, signals);
-        const COLORREF color = signal
-            ? HudSignalColor(signal->kind)
-            : RGB(255, 190, 40);
+        const LoadoutRow* loadoutRow = FindLoadoutRowForLine(line, loadoutSnapshot.rows);
+        const COLORREF color = loadoutRow
+            ? LoadoutRowColor(loadoutRow->kind)
+            : (signal ? HudSignalColor(signal->kind) : RGB(255, 190, 40));
 
         HPEN pen = CreatePen(PS_DOT, signal ? 2 : 1, color);
         HGDIOBJ oldPen = SelectObject(hdc, pen);
@@ -2691,7 +3003,11 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         SetTextColor(hdc, color);
 
         std::wstring displayText;
-        if (signal) {
+        if (loadoutRow) {
+            displayText = LoadoutRowLabel(*loadoutRow);
+            displayText += L" | ";
+        }
+        else if (signal) {
             displayText = HudSignalLabel(*signal);
             displayText += L" | ";
         }
