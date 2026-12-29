@@ -303,6 +303,7 @@ struct KeybindBinding {
     ULONGLONG lastSeen = 0;
     std::wstring key;
     std::wstring sourceText;
+    bool explicitUnbound = false;
 };
 
 struct KeybindSnapshot {
@@ -921,7 +922,13 @@ static KeybindSnapshot ParseKeybindSnapshot(
             }
         }
 
-        if (key.empty()) continue;
+        const bool explicitlyUnbound =
+            HasHudWord(upper, L"NONE") ||
+            HasHudWord(upper, L"UNBOUND") ||
+            HasHudWord(upper, L"UNASSIGNED") ||
+            HasHudWord(upper, L"DISABLED");
+
+        if (key.empty() && !explicitlyUnbound) continue;
 
         KeybindBinding binding{};
         binding.kind = kind;
@@ -932,9 +939,11 @@ static KeybindSnapshot ParseKeybindSnapshot(
         binding.lastSeen = snapshot.lastSeen;
         binding.key = key;
         binding.sourceText = line.text;
+        binding.explicitUnbound = explicitlyUnbound;
 
         for (const auto& old : previous.bindings) {
             if (old.kind != binding.kind || old.key != binding.key ||
+                old.explicitUnbound != binding.explicitUnbound ||
                 UpperAscii(old.sourceText) != UpperAscii(binding.sourceText) ||
                 snapshot.lastSeen - old.lastSeen > 5000) {
                 continue;
@@ -1011,7 +1020,7 @@ static std::wstring KeybindLabel(const KeybindBinding& binding) {
     }
     std::wstring result(action);
     result += L" = ";
-    result += binding.key;
+    result += binding.explicitUnbound ? L"UNBOUND" : binding.key;
     if (binding.stableFrames >= 2) result += L" [stable]";
     return result;
 }
@@ -1395,6 +1404,7 @@ static WORD GetStableDetectedKey(
     size_t found = 0;
     for (const auto& binding : bindings) {
         if (binding.kind != kind || binding.stableFrames < 2 ||
+            binding.explicitUnbound || binding.key.empty() ||
             now - binding.lastSeen > KEYBIND_CACHE_TTL_MS) {
             continue;
         }
