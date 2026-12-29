@@ -9,6 +9,10 @@ on:
 
   workflow_dispatch:
 
+concurrency:
+  group: usoulvision-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: windows-latest
@@ -25,33 +29,51 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Cache ONNX model and runtime
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/rblx-yolo-cheetah.pt
+            build/rblx-yolo-cheetah.onnx
+            build/ort/
+            build/onnxruntime*.dll
+            build/ROBLOX-YOLO-LICENSE.txt
+          key: ${{ runner.os }}-usoulvision-yolo26n-ort1.32-v1
+
       - name: Prepare ONNX model and runtime
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path build | Out-Null
 
-          $modelUrl = "https://raw.githubusercontent.com/rolpon-cpp/roblox-yolo-detector/main/models/rblx-yolo-cheetah.pt"
-          Invoke-WebRequest -Uri $modelUrl -OutFile "build/rblx-yolo-cheetah.pt"
-
-          if ((Get-Item "build/rblx-yolo-cheetah.pt").Length -ne 5497147) {
-            throw "Roblox character model download has an unexpected size"
+          $modelPath = "build/rblx-yolo-cheetah.pt"
+          if (!(Test-Path $modelPath)) {
+            $modelUrl = "https://raw.githubusercontent.com/rolpon-cpp/roblox-yolo-detector/main/models/rblx-yolo-cheetah.pt"
+            Invoke-WebRequest -Uri $modelUrl -OutFile $modelPath
           }
 
-          python -m pip install --upgrade pip
-          python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install ultralytics==8.4.213 onnx
+          if ((Get-Item $modelPath).Length -ne 5497147) {
+            throw "Roblox character model has an unexpected size"
+          }
 
-          python -c "from ultralytics import YOLO; YOLO('build/rblx-yolo-cheetah.pt').export(format='onnx', imgsz=[576,1024], opset=17, nms=False, max_det=300, dynamic=False, simplify=False, device='cpu')"
+          if (!(Test-Path "build/rblx-yolo-cheetah.onnx")) {
+            python -m pip install --upgrade pip
+            python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+            python -m pip install ultralytics==8.4.213 onnx
+
+            python -c "from ultralytics import YOLO; YOLO('build/rblx-yolo-cheetah.pt').export(format='onnx', imgsz=[576,1024], opset=17, nms=False, max_det=300, dynamic=False, simplify=False, device='cpu')"
+          }
 
           if (!(Test-Path "build/rblx-yolo-cheetah.onnx")) {
             throw "ONNX export did not create the character model"
           }
 
-          $ortZip = "build/onnxruntime-win-x64-1.32.0.zip"
-          Invoke-WebRequest -Uri "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip" -OutFile $ortZip
-          Expand-Archive -Path $ortZip -DestinationPath "build/ort" -Force
-
           $ortRoot = "build/ort/onnxruntime-win-x64-1.32.0"
+          if (!(Test-Path "$ortRoot/include/onnxruntime_cxx_api.h") -or
+              !(Test-Path "$ortRoot/lib/onnxruntime.lib")) {
+            $ortZip = "build/onnxruntime-win-x64-1.32.0.zip"
+            Invoke-WebRequest -Uri "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip" -OutFile $ortZip
+            Expand-Archive -Path $ortZip -DestinationPath "build/ort" -Force
+          }
           if (!(Test-Path "$ortRoot/include/onnxruntime_cxx_api.h")) {
             throw "ONNX Runtime headers were not found"
           }
@@ -61,10 +83,13 @@ jobs:
 
           Get-ChildItem "$ortRoot/lib/*.dll" | Copy-Item -Destination "build" -Force
 
-          $licenseUrl = "https://raw.githubusercontent.com/rolpon-cpp/roblox-yolo-detector/main/LICENSE"
-          Invoke-WebRequest -Uri $licenseUrl -OutFile "build/ROBLOX-YOLO-LICENSE.txt"
+          $licensePath = "build/ROBLOX-YOLO-LICENSE.txt"
+          if (!(Test-Path $licensePath)) {
+            $licenseUrl = "https://raw.githubusercontent.com/rolpon-cpp/roblox-yolo-detector/main/LICENSE"
+            Invoke-WebRequest -Uri $licenseUrl -OutFile $licensePath
+          }
 
-          if ((Get-Item "build/ROBLOX-YOLO-LICENSE.txt").Length -lt 30000) {
+          if ((Get-Item $licensePath).Length -lt 30000) {
             throw "Upstream AGPL-3.0 license file was not downloaded correctly"
           }
 
