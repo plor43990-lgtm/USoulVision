@@ -238,6 +238,12 @@ enum class ConsumableProfileKind : int {
     DarkCandy
 };
 
+enum class HpSignalSubject : int {
+    Unknown = 0,
+    Player,
+    Boss
+};
+
 enum class HudSignalKind : int {
     Hp = 1,
     Level,
@@ -268,6 +274,7 @@ struct HudSignal {
     ULONGLONG lastSeen = 0;
     std::wstring sourceText;
     ConsumableProfileKind consumableProfile = ConsumableProfileKind::Unknown;
+    HpSignalSubject hpSubject = HpSignalSubject::Unknown;
     bool inferredCooldownByColor = false;
 };
 
@@ -1440,6 +1447,16 @@ static std::vector<HudSignal> ParseHudSignals(
         signal.bottom = line.bottom;
         signal.lastSeen = now;
         signal.sourceText = line.text;
+        if (kind == HudSignalKind::Hp) {
+            if (HasHudWord(upper, L"BOSS") || HasHudWord(upper, L"ENEMY")) {
+                signal.hpSubject = HpSignalSubject::Boss;
+            }
+            else if (HasHudWord(upper, L"PLAYER") ||
+                HasHudPhrase(upper, L"YOUR HP") ||
+                HasHudPhrase(upper, L"YOUR HEALTH")) {
+                signal.hpSubject = HpSignalSubject::Player;
+            }
+        }
         if (IsKnownConsumableName(line.text)) {
             const auto* profile = FindConsumableEffectProfile(line.text);
             if (profile) {
@@ -1519,7 +1536,13 @@ static COLORREF HudSignalColor(HudSignalKind kind) {
 static std::wstring HudSignalLabel(const HudSignal& signal) {
     const wchar_t* name = L"HUD?";
     switch (signal.kind) {
-    case HudSignalKind::Hp: name = L"HP CANDIDATE"; break;
+    case HudSignalKind::Hp:
+        switch (signal.hpSubject) {
+        case HpSignalSubject::Player: name = L"PLAYER HP?"; break;
+        case HpSignalSubject::Boss: name = L"BOSS HP?"; break;
+        default: name = L"HP UNKNOWN"; break;
+        }
+        break;
     case HudSignalKind::Level: name = L"LEVEL"; break;
     case HudSignalKind::Tp: name = L"TP"; break;
     case HudSignalKind::Cooldown:
@@ -3726,6 +3749,9 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
 
     size_t hpCount = 0;
     size_t stableHpCount = 0;
+    size_t playerHpCount = 0;
+    size_t bossHpCount = 0;
+    size_t unknownHpCount = 0;
     size_t levelCount = 0;
     size_t tpCount = 0;
     size_t cooldownCount = 0;
@@ -3781,6 +3807,9 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         case HudSignalKind::Hp:
             ++hpCount;
             if (signal.stableFrames >= 2) ++stableHpCount;
+            if (signal.hpSubject == HpSignalSubject::Player) ++playerHpCount;
+            else if (signal.hpSubject == HpSignalSubject::Boss) ++bossHpCount;
+            else ++unknownHpCount;
             break;
         case HudSignalKind::Level: ++levelCount; break;
         case HudSignalKind::Tp: ++tpCount; break;
@@ -3799,7 +3828,7 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
     }
 
     const PreviewRect preview = GetPreviewRect(hwnd);
-    wchar_t info[260]{};
+    wchar_t info[340]{};
 
     if (g_ocrFailed.load() && !g_ocrReady.load()) {
         wcscpy_s(info, L"WINDOW OCR: unavailable (install a Windows OCR language)");
@@ -3815,10 +3844,13 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
             (GetTickCount64() - lastResult) / 1000;
         swprintf_s(
             info,
-            L"OCR %zu | HP %zu/%zu | LV %zu TP %zu CD %zu BUFF %zu FOOD %zu | LOADOUT %zu SLOTS %zu | W %zu A %zu EQ %zu EMPTY %zu | %lu ms | %llu s",
+            L"OCR %zu | HP %zu stable %zu [P%zu B%zu ?%zu] | LV %zu TP %zu CD %zu BUFF %zu FOOD %zu | LOADOUT %zu SLOTS %zu | W %zu A %zu EQ %zu EMPTY %zu | %lu ms | %llu s",
             lines.size(),
             hpCount,
             stableHpCount,
+            playerHpCount,
+            bossHpCount,
+            unknownHpCount,
             levelCount,
             tpCount,
             cooldownCount,
