@@ -1395,7 +1395,7 @@ static WORD GetStableDetectedKey(
     size_t found = 0;
     for (const auto& binding : bindings) {
         if (binding.kind != kind || binding.stableFrames < 2 ||
-            now - binding.lastSeen > 6000) {
+            now - binding.lastSeen > KEYBIND_CACHE_TTL_MS) {
             continue;
         }
         if (found++ == ordinal) {
