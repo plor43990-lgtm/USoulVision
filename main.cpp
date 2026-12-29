@@ -229,7 +229,13 @@ enum class ConsumableProfileKind : int {
     SPotion,
     HotCat,
     XSoul,
-    SanzuBean
+    SanzuBean,
+    MonsterCandy,
+    NiceCream,
+    LegendaryHero,
+    AstronautFood,
+    LancerCookie,
+    DarkCandy
 };
 
 enum class HudSignalKind : int {
@@ -420,7 +426,7 @@ static const ConsumableEffectProfile* FindConsumableEffectProfile(
         {
             ConsumableProfileKind::RainingCloud,
             L"Raining Cloud Cookie",
-            200, 0, 8, 0, 0, 0, 0, 0, true
+            200, 0, 8, 0, 0, 0, 0, 0, true, 0, 50
         },
         {
             ConsumableProfileKind::FlamingMoon,
@@ -481,6 +487,36 @@ static const ConsumableEffectProfile* FindConsumableEffectProfile(
             ConsumableProfileKind::SanzuBean,
             L"Sanzu Bean",
             90, 0, 0, 0, 0, 0, 0, 0, false
+        },
+        {
+            ConsumableProfileKind::MonsterCandy,
+            L"Monster Candy",
+            0, 0, 0, 0, 0, 0, 0, 0, false, 125
+        },
+        {
+            ConsumableProfileKind::NiceCream,
+            L"Nice Cream",
+            0, 0, 0, 0, 0, 0, 0, 0, false, 500
+        },
+        {
+            ConsumableProfileKind::LegendaryHero,
+            L"Legendary Hero",
+            0, 0, 0, 0, 0, 0, 0, 0, false, 1500
+        },
+        {
+            ConsumableProfileKind::AstronautFood,
+            L"Astronaut Food",
+            0, 0, 0, 0, 0, 0, 0, 0, false, 150000, 0, 6
+        },
+        {
+            ConsumableProfileKind::LancerCookie,
+            L"Lancer Cookie",
+            0, 0, 0, 0, 0, 0, 0, 0, false, 250000
+        },
+        {
+            ConsumableProfileKind::DarkCandy,
+            L"Dark Candy",
+            0, 0, 0, 0, 0, 0, 0, 0, false, 500000
         }
     };
 
@@ -492,9 +528,23 @@ static const ConsumableEffectProfile* FindConsumableEffectProfile(
         }
     }
 
-    // Community sources use a misspelling for this item's title in places.
+    // Accept the spelling used by the in-game recovery item list and OCR variants.
+    const auto findByKind = [&profiles](ConsumableProfileKind kind)
+        -> const ConsumableEffectProfile* {
+        for (const auto& profile : profiles) {
+            if (profile.kind == kind) return &profile;
+        }
+        return nullptr;
+    };
+
     if (upper.find(L"MULITVERSAL SOUL OF BRAVERY") != std::wstring::npos) {
-        return &profiles[0];
+        return findByKind(ConsumableProfileKind::Bravery);
+    }
+    if (upper.find(L"PAPYRUS SPAGHETTI") != std::wstring::npos) {
+        return findByKind(ConsumableProfileKind::PapyrusSpaghetti);
+    }
+    if (upper.find(L"BUTTERSCOTCH PIE") != std::wstring::npos) {
+        return findByKind(ConsumableProfileKind::ButterscochPie);
     }
     return nullptr;
 }
@@ -531,6 +581,18 @@ static std::wstring ConsumableEffectLabel(ConsumableProfileKind kind) {
         return L"HEAL 50% MAX HP";
     case ConsumableProfileKind::SanzuBean:
         return L"HEAL 90% MAX HP";
+    case ConsumableProfileKind::MonsterCandy:
+        return L"HEAL 125 HP";
+    case ConsumableProfileKind::NiceCream:
+        return L"HEAL 500 HP";
+    case ConsumableProfileKind::LegendaryHero:
+        return L"HEAL 1,500 HP";
+    case ConsumableProfileKind::AstronautFood:
+        return L"HEAL 150,000 HP; JUMP +6";
+    case ConsumableProfileKind::LancerCookie:
+        return L"HEAL 250,000 HP";
+    case ConsumableProfileKind::DarkCandy:
+        return L"HEAL 500,000 HP";
     default:
         return L"EFFECT NOT VERIFIED";
     }
@@ -574,7 +636,6 @@ static bool IsKnownConsumableName(const std::wstring& text) {
         L"LANCER COOKIE",
         L"DARK CANDY",
         L"PAPYRUS SPAGHETTI",
-        L"PAPYRUS SPAGETTI",
         L"PAPYRUS SPAGETTI",
         L"LEGENDARY HERO",
         L"NICE CREAM",
