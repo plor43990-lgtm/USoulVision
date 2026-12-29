@@ -322,6 +322,7 @@ struct LoadoutRow {
     int right = 0;
     int bottom = 0;
     int setNumber = 0;
+    bool activeCandidate = false;
     int stableFrames = 1;
     ULONGLONG lastSeen = 0;
     std::wstring text;
@@ -932,6 +933,11 @@ static std::vector<LoadoutRow> ParseLoadoutRows(
             }
         }
 
+        row.activeCandidate =
+            HasHudWord(upper, L"ACTIVE") ||
+            HasHudWord(upper, L"SELECTED") ||
+            HasHudWord(upper, L"EQUIPPED");
+
         row.left = line.left;
         row.top = line.top;
         row.right = line.right;
@@ -982,11 +988,58 @@ static std::vector<LoadoutRow> ParseLoadoutRows(
         row.kind = bestKind;
     }
 
+    // Some menu layouts render ACTIVE / SELECTED / EQUIPPED in a separate
+    // OCR box beside the numbered set. Associate it only with the nearest
+    // numbered selector on the same visual row; never infer from order alone.
+    for (const auto& marker : rows) {
+        if (marker.kind != LoadoutRowKind::EquippedMarker) {
+            continue;
+        }
+
+        const int markerCenterX = (marker.left + marker.right) / 2;
+        const int markerCenterY = (marker.top + marker.bottom) / 2;
+        int bestScore = INT_MAX;
+        size_t bestIndex = rows.size();
+
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto& candidate = rows[i];
+            const bool numberedSet =
+                (candidate.kind == LoadoutRowKind::SetSelector ||
+                 candidate.kind == LoadoutRowKind::ItemSetSection ||
+                 candidate.kind == LoadoutRowKind::ArmorSetSection) &&
+                candidate.setNumber >= 1;
+            if (!numberedSet) {
+                continue;
+            }
+
+            const int candidateCenterX = (candidate.left + candidate.right) / 2;
+            const int candidateCenterY = (candidate.top + candidate.bottom) / 2;
+            const int dx = std::abs(candidateCenterX - markerCenterX);
+            const int dy = std::abs(candidateCenterY - markerCenterY);
+
+            // Markers are expected on the same row / just beside a selector.
+            if (dx > 300 || dy > 48) {
+                continue;
+            }
+
+            const int score = dx + dy * 3;
+            if (score < bestScore) {
+                bestScore = score;
+                bestIndex = i;
+            }
+        }
+
+        if (bestIndex < rows.size()) {
+            rows[bestIndex].activeCandidate = true;
+        }
+    }
+
     // A row is stable only when the same text and category reappear near the
     // same location. This prevents a transient OCR misread becoming a profile.
     for (auto& row : rows) {
         for (const auto& old : previous.rows) {
             if (old.kind != row.kind ||
+                old.activeCandidate != row.activeCandidate ||
                 UpperAscii(old.text) != UpperAscii(row.text) ||
                 GetTickCount64() - old.lastSeen > 5000) {
                 continue;
@@ -1008,7 +1061,10 @@ static std::vector<LoadoutRow> ParseLoadoutRows(
     return rows;
 }
 
-static COLORREF LoadoutRowColor(LoadoutRowKind kind) {
+static COLORREF LoadoutRowColor(LoadoutRowKind kind, bool activeCandidate = false) {
+    if (activeCandidate) {
+        return RGB(100, 235, 140);
+    }
     switch (kind) {
     case LoadoutRowKind::MenuTitle: return RGB(205, 175, 255);
     case LoadoutRowKind::WeaponSection: return RGB(95, 190, 255);
@@ -1042,6 +1098,9 @@ static std::wstring LoadoutRowLabel(const LoadoutRow& row) {
     if (row.setNumber > 0) {
         result += L" #";
         result += std::to_wstring(row.setNumber);
+    }
+    if (row.activeCandidate) {
+        result += L" [ACTIVE?]";
     }
     if (row.stableFrames >= 2) {
         result += L" [stable]";
@@ -3774,8 +3833,15 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
     size_t armorEntryCount = 0;
     size_t genericEntryCount = 0;
     size_t stableEntryCount = 0;
+    size_t activeSetCandidates = 0;
 
     for (const auto& row : loadoutSnapshot.rows) {
+        if (row.activeCandidate &&
+            (row.kind == LoadoutRowKind::SetSelector ||
+             row.kind == LoadoutRowKind::ItemSetSection ||
+             row.kind == LoadoutRowKind::ArmorSetSection)) {
+            ++activeSetCandidates;
+        }
         if (row.kind == LoadoutRowKind::WeaponEntryCandidate) ++weaponEntryCount;
         else if (row.kind == LoadoutRowKind::ArmorEntryCandidate) ++armorEntryCount;
         else if (row.kind == LoadoutRowKind::UnknownEntryCandidate) ++genericEntryCount;
@@ -3885,13 +3951,14 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         swprintf_s(
             loadoutInfo,
             loadoutSnapshot.visible
-                ? L"LOADOUT MENU: %zu rows | weapon candidates %zu | armor candidates %zu | other %zu | stable %zu"
-                : L"LAST LOADOUT: %zu rows | weapon candidates %zu | armor candidates %zu | other %zu | stable %zu",
+                ? L"LOADOUT MENU: %zu rows | weapon %zu | armor %zu | other %zu | stable %zu | active? %zu"
+                : L"LAST LOADOUT: %zu rows | weapon %zu | armor %zu | other %zu | stable %zu | active? %zu",
             loadoutSnapshot.rows.size(),
             weaponEntryCount,
             armorEntryCount,
             genericEntryCount,
-            stableEntryCount
+            stableEntryCount,
+            activeSetCandidates
         );
         const COLORREF previousColor = SetTextColor(hdc, RGB(205, 175, 255));
         TextOutW(hdc, preview.left + 8, preview.top + 27,
@@ -3966,7 +4033,7 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
             : (keybind
                 ? RGB(140, 215, 255)
                 : (loadoutRow
-                    ? LoadoutRowColor(loadoutRow->kind)
+                    ? LoadoutRowColor(loadoutRow->kind, loadoutRow->activeCandidate)
                     : (signal
                         ? HudSignalColor(signal->kind)
                         : (line.redTextCandidate ? RGB(255, 95, 95) : RGB(255, 190, 40)))));
