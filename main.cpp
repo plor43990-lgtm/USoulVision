@@ -3926,7 +3926,7 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
                     ? LoadoutRowColor(loadoutRow->kind)
                     : (signal
                         ? HudSignalColor(signal->kind)
-                        : (line.redTextCandidate ? RGB(255, 95, 95) : RGB(255, 190, 40))));
+                        : (line.redTextCandidate ? RGB(255, 95, 95) : RGB(255, 190, 40)))));
 
         HPEN pen = CreatePen(PS_DOT, signal ? 2 : 1, color);
         HGDIOBJ oldPen = SelectObject(hdc, pen);
