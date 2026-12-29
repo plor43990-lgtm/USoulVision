@@ -276,6 +276,32 @@ struct LoadoutSnapshot {
     std::vector<LoadoutRow> rows;
 };
 
+enum class KeybindActionKind : int {
+    Skill = 0,
+    Special,
+    Food,
+    Item,
+    Attack
+};
+
+struct KeybindBinding {
+    KeybindActionKind kind = KeybindActionKind::Skill;
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    int stableFrames = 1;
+    ULONGLONG lastSeen = 0;
+    std::wstring key;
+    std::wstring sourceText;
+};
+
+struct KeybindSnapshot {
+    bool visible = false;
+    ULONGLONG lastSeen = 0;
+    std::vector<KeybindBinding> bindings;
+};
+
 static bool IsAsciiWordChar(wchar_t ch) {
     return (ch >= L'A' && ch <= L'Z') ||
         (ch >= L'0' && ch <= L'9');
@@ -623,6 +649,185 @@ static std::wstring LoadoutRowLabel(const LoadoutRow& row) {
     return result;
 }
 
+static bool IsKnownKeyToken(const std::wstring& token) {
+    if (token.size() == 1) {
+        const wchar_t ch = token[0];
+        return (ch >= L'A' && ch <= L'Z') ||
+            (ch >= L'0' && ch <= L'9');
+    }
+
+    if (token.size() >= 2 && token[0] == L'F') {
+        int value = 0;
+        for (size_t i = 1; i < token.size(); ++i) {
+            if (token[i] < L'0' || token[i] > L'9') return false;
+            value = value * 10 + static_cast<int>(token[i] - L'0');
+        }
+        return value >= 1 && value <= 12;
+    }
+
+    static const wchar_t* namedKeys[] = {
+        L"SPACE", L"SHIFT", L"CTRL", L"CONTROL", L"ALT",
+        L"TAB", L"ENTER", L"RETURN", L"ESC", L"ESCAPE",
+        L"BACKSPACE", L"DELETE", L"INSERT", L"HOME", L"END",
+        L"PAGEUP", L"PAGEDOWN", L"UP", L"DOWN", L"LEFT", L"RIGHT",
+        L"MOUSE1", L"MOUSE2", L"LMB", L"RMB"
+    };
+    for (const auto* key : namedKeys) {
+        if (token == key) return true;
+    }
+    return false;
+}
+
+static std::wstring ExtractTrailingKeyToken(const std::wstring& source) {
+    const std::wstring upper = UpperAscii(source);
+    std::vector<std::wstring> tokens;
+    std::wstring current;
+
+    for (const wchar_t ch : upper) {
+        const bool alphaNumeric =
+            (ch >= L'A' && ch <= L'Z') || (ch >= L'0' && ch <= L'9');
+        if (alphaNumeric) {
+            current.push_back(ch);
+        }
+        else if (!current.empty()) {
+            tokens.push_back(current);
+            current.clear();
+        }
+    }
+    if (!current.empty()) tokens.push_back(current);
+
+    if (tokens.empty()) return L"";
+
+    std::wstring key = tokens.back();
+    if (key == L"SHIFT" && tokens.size() >= 2 &&
+        (tokens[tokens.size() - 2] == L"LEFT" ||
+         tokens[tokens.size() - 2] == L"RIGHT")) {
+        key = tokens[tokens.size() - 2] + L" " + key;
+    }
+
+    if (!IsKnownKeyToken(key)) return L"";
+    return key;
+}
+
+static KeybindSnapshot ParseKeybindSnapshot(
+    const std::vector<OcrOverlayLine>& lines,
+    const KeybindSnapshot& previous
+) {
+    KeybindSnapshot snapshot{};
+    for (const auto& line : lines) {
+        const std::wstring upper = UpperAscii(line.text);
+        if (HasHudPhrase(upper, L"KEYBINDS") ||
+            HasHudPhrase(upper, L"KEY BINDS") ||
+            HasHudPhrase(upper, L"KEYBIND")) {
+            snapshot.visible = true;
+            break;
+        }
+    }
+
+    if (!snapshot.visible) {
+        return snapshot;
+    }
+
+    snapshot.lastSeen = GetTickCount64();
+    snapshot.bindings.reserve(std::min<size_t>(lines.size(), 24));
+
+    for (const auto& line : lines) {
+        const std::wstring upper = UpperAscii(line.text);
+        KeybindActionKind kind{};
+        bool actionRecognized = true;
+
+        if (HasHudWord(upper, L"FOOD") ||
+            HasHudWord(upper, L"CONSUMABLE")) {
+            kind = KeybindActionKind::Food;
+        }
+        else if (HasHudWord(upper, L"SPECIAL")) {
+            kind = KeybindActionKind::Special;
+        }
+        else if (HasHudWord(upper, L"SKILL") ||
+            HasHudWord(upper, L"ABILITY")) {
+            kind = KeybindActionKind::Skill;
+        }
+        else if (HasHudWord(upper, L"ITEM")) {
+            kind = KeybindActionKind::Item;
+        }
+        else if (HasHudWord(upper, L"WEAPON") ||
+            HasHudWord(upper, L"ATTACK")) {
+            kind = KeybindActionKind::Attack;
+        }
+        else {
+            actionRecognized = false;
+        }
+
+        if (!actionRecognized) continue;
+
+        const std::wstring key = ExtractTrailingKeyToken(line.text);
+        if (key.empty()) continue;
+
+        KeybindBinding binding{};
+        binding.kind = kind;
+        binding.left = line.left;
+        binding.top = line.top;
+        binding.right = line.right;
+        binding.bottom = line.bottom;
+        binding.lastSeen = snapshot.lastSeen;
+        binding.key = key;
+        binding.sourceText = line.text;
+
+        for (const auto& old : previous.bindings) {
+            if (old.kind != binding.kind || old.key != binding.key ||
+                UpperAscii(old.sourceText) != UpperAscii(binding.sourceText) ||
+                snapshot.lastSeen - old.lastSeen > 5000) {
+                continue;
+            }
+
+            const int oldX = (old.left + old.right) / 2;
+            const int oldY = (old.top + old.bottom) / 2;
+            const int newX = (binding.left + binding.right) / 2;
+            const int newY = (binding.top + binding.bottom) / 2;
+            if (std::abs(oldX - newX) <= 90 &&
+                std::abs(oldY - newY) <= 45) {
+                binding.stableFrames = std::min(old.stableFrames + 1, 99);
+                break;
+            }
+        }
+
+        snapshot.bindings.push_back(std::move(binding));
+        if (snapshot.bindings.size() >= 24) break;
+    }
+
+    return snapshot;
+}
+
+static const KeybindBinding* FindKeybindForLine(
+    const OcrOverlayLine& line,
+    const std::vector<KeybindBinding>& bindings
+) {
+    for (const auto& binding : bindings) {
+        if (binding.left == line.left && binding.top == line.top &&
+            binding.right == line.right && binding.bottom == line.bottom &&
+            UpperAscii(binding.sourceText) == UpperAscii(line.text)) {
+            return &binding;
+        }
+    }
+    return nullptr;
+}
+
+static std::wstring KeybindLabel(const KeybindBinding& binding) {
+    const wchar_t* action = L"KEY";
+    switch (binding.kind) {
+    case KeybindActionKind::Skill: action = L"SKILL KEY"; break;
+    case KeybindActionKind::Special: action = L"SPECIAL KEY"; break;
+    case KeybindActionKind::Food: action = L"FOOD KEY"; break;
+    case KeybindActionKind::Item: action = L"ITEM KEY"; break;
+    case KeybindActionKind::Attack: action = L"ATTACK KEY"; break;
+    }
+    std::wstring result(action);
+    result += L" = ";
+    result += binding.key;
+    if (binding.stableFrames >= 2) result += L" [stable]";
+    return result;
+}
+
 static const LoadoutRow* FindLoadoutRowForLine(
     const OcrOverlayLine& line,
     const std::vector<LoadoutRow>& rows
@@ -847,6 +1052,7 @@ static std::wstring HudSignalLabel(const HudSignal& signal) {
 
 static std::vector<HudSignal> g_hudSignals;
 static LoadoutSnapshot g_loadoutSnapshot;
+static KeybindSnapshot g_keybindSnapshot;
 
 struct PreviewRect {
     int left;
@@ -1076,6 +1282,7 @@ static void OcrWorker() {
                     if (g_loadoutSnapshot.visible) {
                         g_loadoutSnapshot.lastSeen = GetTickCount64();
                     }
+                    g_keybindSnapshot = ParseKeybindSnapshot(lines, g_keybindSnapshot);
                     g_ocrLines = std::move(lines);
                     g_ocrLastResult = GetTickCount64();
                     g_ocrLastMs = elapsed;
@@ -2837,6 +3044,7 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
     std::vector<OcrOverlayLine> lines;
     std::vector<HudSignal> signals;
     LoadoutSnapshot loadoutSnapshot;
+    KeybindSnapshot keybindSnapshot;
     ULONGLONG lastResult = 0;
     DWORD lastMs = 0;
     int imageWidth = 0;
@@ -2847,6 +3055,7 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         lines = g_ocrLines;
         signals = g_hudSignals;
         loadoutSnapshot = g_loadoutSnapshot;
+        keybindSnapshot = g_keybindSnapshot;
         lastResult = g_ocrLastResult;
         lastMs = g_ocrLastMs;
         imageWidth = g_ocrImageWidth;
@@ -2974,6 +3183,28 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         SetTextColor(hdc, previousColor);
     }
 
+    if (keybindSnapshot.visible &&
+        GetTickCount64() - keybindSnapshot.lastSeen <= 6000) {
+        size_t skillKeys = 0, specialKeys = 0, foodKeys = 0, itemKeys = 0;
+        for (const auto& binding : keybindSnapshot.bindings) {
+            switch (binding.kind) {
+            case KeybindActionKind::Skill: ++skillKeys; break;
+            case KeybindActionKind::Special: ++specialKeys; break;
+            case KeybindActionKind::Food: ++foodKeys; break;
+            case KeybindActionKind::Item: ++itemKeys; break;
+            default: break;
+            }
+        }
+        wchar_t keyInfo[200]{};
+        swprintf_s(keyInfo,
+            L"KEYBINDS: %zu read | skills %zu | specials %zu | food %zu | items %zu",
+            keybindSnapshot.bindings.size(), skillKeys, specialKeys, foodKeys, itemKeys);
+        const COLORREF previousColor = SetTextColor(hdc, RGB(140, 215, 255));
+        TextOutW(hdc, preview.left + 8, preview.top + 46,
+            keyInfo, static_cast<int>(wcslen(keyInfo)));
+        SetTextColor(hdc, previousColor);
+    }
+
     if (lastResult == 0 ||
         GetTickCount64() - lastResult > 6000 ||
         imageWidth != g_width ||
@@ -2991,9 +3222,12 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
 
         const HudSignal* signal = FindHudSignalForLine(line, signals);
         const LoadoutRow* loadoutRow = FindLoadoutRowForLine(line, loadoutSnapshot.rows);
-        const COLORREF color = loadoutRow
-            ? LoadoutRowColor(loadoutRow->kind)
-            : (signal ? HudSignalColor(signal->kind) : RGB(255, 190, 40));
+        const KeybindBinding* keybind = FindKeybindForLine(line, keybindSnapshot.bindings);
+        const COLORREF color = keybind
+            ? RGB(140, 215, 255)
+            : (loadoutRow
+                ? LoadoutRowColor(loadoutRow->kind)
+                : (signal ? HudSignalColor(signal->kind) : RGB(255, 190, 40)));
 
         HPEN pen = CreatePen(PS_DOT, signal ? 2 : 1, color);
         HGDIOBJ oldPen = SelectObject(hdc, pen);
@@ -3007,7 +3241,11 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         SetTextColor(hdc, color);
 
         std::wstring displayText;
-        if (loadoutRow) {
+        if (keybind) {
+            displayText = KeybindLabel(*keybind);
+            displayText += L" | ";
+        }
+        else if (loadoutRow) {
             displayText = LoadoutRowLabel(*loadoutRow);
             displayText += L" | ";
         }
