@@ -306,10 +306,13 @@ struct KeybindBinding {
 };
 
 struct KeybindSnapshot {
-    bool visible = false;
-    ULONGLONG lastSeen = 0;
+    bool visible = false; // true only while the menu is visible
+    ULONGLONG lastSeen = 0; // time of last successful menu scan
     std::vector<KeybindBinding> bindings;
 };
+
+static constexpr ULONGLONG LOADOUT_CACHE_TTL_MS = 5ull * 60ull * 1000ull;
+static constexpr ULONGLONG KEYBIND_CACHE_TTL_MS = 15ull * 60ull * 1000ull;
 
 static bool IsAsciiWordChar(wchar_t ch) {
     return (ch >= L'A' && ch <= L'Z') ||
@@ -831,6 +834,7 @@ static KeybindSnapshot ParseKeybindSnapshot(
     const KeybindSnapshot& previous
 ) {
     KeybindSnapshot snapshot{};
+    const ULONGLONG now = GetTickCount64();
     for (const auto& line : lines) {
         const std::wstring upper = UpperAscii(line.text);
         if (HasHudPhrase(upper, L"KEYBINDS") ||
@@ -842,10 +846,17 @@ static KeybindSnapshot ParseKeybindSnapshot(
     }
 
     if (!snapshot.visible) {
+        // Keep the last known bindings after the menu closes. The combat
+        // controller may use them only while this cache remains fresh.
+        if (previous.lastSeen != 0 &&
+            now - previous.lastSeen <= KEYBIND_CACHE_TTL_MS) {
+            snapshot.lastSeen = previous.lastSeen;
+            snapshot.bindings = previous.bindings;
+        }
         return snapshot;
     }
 
-    snapshot.lastSeen = GetTickCount64();
+    snapshot.lastSeen = now;
     snapshot.bindings.reserve(std::min<size_t>(lines.size(), 24));
 
     for (const auto& line : lines) {
@@ -942,6 +953,34 @@ static KeybindSnapshot ParseKeybindSnapshot(
 
         snapshot.bindings.push_back(std::move(binding));
         if (snapshot.bindings.size() >= 24) break;
+    }
+
+    // OCR can miss one row on a particular frame. Preserve prior entries for
+    // action categories that were not visible in this scan, but let a newly
+    // read category replace its old values.
+    if (previous.lastSeen != 0 &&
+        now - previous.lastSeen <= KEYBIND_CACHE_TTL_MS) {
+        const KeybindActionKind kinds[] = {
+            KeybindActionKind::Skill,
+            KeybindActionKind::Special,
+            KeybindActionKind::Food,
+            KeybindActionKind::Item,
+            KeybindActionKind::Attack
+        };
+        for (const auto kind : kinds) {
+            const bool foundCurrent = std::any_of(
+                snapshot.bindings.begin(), snapshot.bindings.end(),
+                [kind](const KeybindBinding& item) { return item.kind == kind; }
+            );
+            if (!foundCurrent) {
+                for (const auto& old : previous.bindings) {
+                    if (old.kind == kind &&
+                        now - old.lastSeen <= KEYBIND_CACHE_TTL_MS) {
+                        snapshot.bindings.push_back(old);
+                    }
+                }
+            }
+        }
     }
 
     return snapshot;
@@ -1346,9 +1385,8 @@ static WORD GetStableDetectedKey(
 
     {
         std::lock_guard<std::mutex> lock(g_ocrResultsMutex);
-        if (!g_keybindSnapshot.visible ||
-            g_keybindSnapshot.lastSeen == 0 ||
-            now - g_keybindSnapshot.lastSeen > 6000) {
+        if (g_keybindSnapshot.lastSeen == 0 ||
+            now - g_keybindSnapshot.lastSeen > KEYBIND_CACHE_TTL_MS) {
             return 0;
         }
         bindings = g_keybindSnapshot.bindings;
@@ -1532,14 +1570,24 @@ static void OcrWorker() {
                 {
                     std::lock_guard<std::mutex> lock(g_ocrResultsMutex);
                     g_hudSignals = ParseHudSignals(lines, g_hudSignals);
-                    g_loadoutSnapshot.rows = ParseLoadoutRows(
+                    bool loadoutMenuVisible = false;
+                    auto scannedLoadoutRows = ParseLoadoutRows(
                         lines,
                         g_loadoutSnapshot,
-                        g_loadoutSnapshot.visible
+                        loadoutMenuVisible
                     );
-                    if (g_loadoutSnapshot.visible) {
+                    g_loadoutSnapshot.visible = loadoutMenuVisible;
+                    if (loadoutMenuVisible) {
+                        if (!scannedLoadoutRows.empty()) {
+                            g_loadoutSnapshot.rows = std::move(scannedLoadoutRows);
+                        }
                         g_loadoutSnapshot.lastSeen = GetTickCount64();
                     }
+                    else if (g_loadoutSnapshot.lastSeen == 0 ||
+                        GetTickCount64() - g_loadoutSnapshot.lastSeen > LOADOUT_CACHE_TTL_MS) {
+                        g_loadoutSnapshot.rows.clear();
+                    }
+
                     g_keybindSnapshot = ParseKeybindSnapshot(lines, g_keybindSnapshot);
                     g_ocrLines = std::move(lines);
                     g_ocrLastResult = GetTickCount64();
@@ -3423,12 +3471,14 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
     SetTextColor(hdc, oldColor);
     SetBkMode(hdc, oldMode);
 
-    if (loadoutSnapshot.visible &&
-        GetTickCount64() - loadoutSnapshot.lastSeen <= 6000) {
+    if (loadoutSnapshot.lastSeen != 0 &&
+        GetTickCount64() - loadoutSnapshot.lastSeen <= LOADOUT_CACHE_TTL_MS) {
         wchar_t loadoutInfo[220]{};
         swprintf_s(
             loadoutInfo,
-            L"LOADOUT SCAN: %zu rows | weapon candidates %zu | armor candidates %zu | other %zu | stable %zu",
+            loadoutSnapshot.visible
+                ? L"LOADOUT MENU: %zu rows | weapon candidates %zu | armor candidates %zu | other %zu | stable %zu"
+                : L"LAST LOADOUT: %zu rows | weapon candidates %zu | armor candidates %zu | other %zu | stable %zu",
             loadoutSnapshot.rows.size(),
             weaponEntryCount,
             armorEntryCount,
@@ -3441,8 +3491,8 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         SetTextColor(hdc, previousColor);
     }
 
-    if (keybindSnapshot.visible &&
-        GetTickCount64() - keybindSnapshot.lastSeen <= 6000) {
+    if (keybindSnapshot.lastSeen != 0 &&
+        GetTickCount64() - keybindSnapshot.lastSeen <= KEYBIND_CACHE_TTL_MS) {
         size_t skillKeys = 0, specialKeys = 0, foodKeys = 0, itemKeys = 0;
         for (const auto& binding : keybindSnapshot.bindings) {
             switch (binding.kind) {
@@ -3455,7 +3505,9 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         }
         wchar_t keyInfo[200]{};
         swprintf_s(keyInfo,
-            L"KEYBINDS: %zu read | skills %zu | specials %zu | food %zu | items %zu",
+            keybindSnapshot.visible
+                ? L"KEYBINDS MENU: %zu read | skills %zu | specials %zu | food %zu | items %zu"
+                : L"KEYBINDS SAVED: %zu read | skills %zu | specials %zu | food %zu | items %zu",
             keybindSnapshot.bindings.size(), skillKeys, specialKeys, foodKeys, itemKeys);
         const COLORREF previousColor = SetTextColor(hdc, RGB(140, 215, 255));
         TextOutW(hdc, preview.left + 8, preview.top + 46,
