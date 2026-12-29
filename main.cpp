@@ -211,6 +211,14 @@ static constexpr size_t OCR_MAX_FRAME_BYTES = 48u * 1024u * 1024u;
 
 // Parsed HUD values are diagnostic candidates only. Screen position and
 // repeated sightings are retained so later combat logic can verify each role.
+enum class ConsumableProfileKind : int {
+    Unknown = 0,
+    Bravery,
+    HelpFromVoid,
+    RainingCloud,
+    FlamingMoon
+};
+
 enum class HudSignalKind : int {
     Hp = 1,
     Level,
@@ -240,6 +248,7 @@ struct HudSignal {
     int stableFrames = 1;
     ULONGLONG lastSeen = 0;
     std::wstring sourceText;
+    ConsumableProfileKind consumableProfile = ConsumableProfileKind::Unknown;
 };
 
 // A loadout snapshot groups OCR rows into sections. It never clicks or changes
@@ -354,6 +363,79 @@ static bool HasNumberedHudLabel(const std::wstring& text, const wchar_t* label, 
     if (!HasHudWord(text, label)) return false;
     const auto numbers = ExtractHudNumbers(text);
     return !numbers.empty() && numbers.front() >= 1 && numbers.front() <= maxValue;
+}
+
+struct ConsumableEffectProfile {
+    ConsumableProfileKind kind = ConsumableProfileKind::Unknown;
+    const wchar_t* name = L"Unknown item";
+    int healMaxHpPercent = 0;
+    int healMissingHpPercent = 0;
+    int healOverTimeSeconds = 0;
+    int hpCostPercent = 0;
+    int attackBuffPercent = 0;
+    int attackBuffSeconds = 0;
+    int damageReductionPercent = 0;
+    int damageReductionSeconds = 0;
+    bool attackPenaltyWhileCooldown = false;
+};
+
+// Cooldown values are intentionally not hard-coded: the available item
+// references disagree on several timers, so the live in-game cooldown must
+// be read before any item can be scheduled.
+static const ConsumableEffectProfile* FindConsumableEffectProfile(
+    const std::wstring& sourceText
+) {
+    static const ConsumableEffectProfile profiles[] = {
+        {
+            ConsumableProfileKind::Bravery,
+            L"Multiversal Soul of Bravery",
+            25, 0, 0, 0, 10, 15, 0, 0, false
+        },
+        {
+            ConsumableProfileKind::HelpFromVoid,
+            L"Help from the Void",
+            0, 31, 0, 0, 0, 0, 50, 8, false
+        },
+        {
+            ConsumableProfileKind::RainingCloud,
+            L"Raining Cloud Cookie",
+            200, 0, 8, 0, 0, 0, 0, 0, true
+        },
+        {
+            ConsumableProfileKind::FlamingMoon,
+            L"Flaming Moon Cookie",
+            30, 0, 5, 10, 0, 0, 0, 0, false
+        }
+    };
+
+    const std::wstring upper = UpperAscii(sourceText);
+    for (const auto& profile : profiles) {
+        const std::wstring name = UpperAscii(profile.name);
+        if (upper.find(name) != std::wstring::npos) {
+            return &profile;
+        }
+    }
+
+    // Community sources use a misspelling for this item's title in places.
+    if (upper.find(L"MULITVERSAL SOUL OF BRAVERY") != std::wstring::npos) {
+        return &profiles[0];
+    }
+    return nullptr;
+}
+
+static std::wstring ConsumableEffectLabel(ConsumableProfileKind kind) {
+    switch (kind) {
+    case ConsumableProfileKind::Bravery:
+        return L"HEAL 25% MAX + DAMAGE +10% / 15s";
+    case ConsumableProfileKind::HelpFromVoid:
+        return L"HEAL 31% MISSING + DAMAGE TAKEN -50% / 8s";
+    case ConsumableProfileKind::RainingCloud:
+        return L"HEAL 200% OVER 8s; DAMAGE HALVED DURING COOLDOWN";
+    case ConsumableProfileKind::FlamingMoon:
+        return L"COST 10% HP; HEAL 30% OVER 5s";
+    default:
+        return L"EFFECT NOT VERIFIED";
+    }
 }
 
 static bool IsHudOnlyText(const std::wstring& text) {
@@ -1007,6 +1089,12 @@ static std::vector<HudSignal> ParseHudSignals(
         signal.bottom = line.bottom;
         signal.lastSeen = now;
         signal.sourceText = line.text;
+        if (kind == HudSignalKind::Consumable) {
+            const auto* profile = FindConsumableEffectProfile(line.text);
+            if (profile) {
+                signal.consumableProfile = profile->kind;
+            }
+        }
 
         if (!numbers.empty()) {
             signal.primary = numbers[0];
@@ -1083,7 +1171,7 @@ static std::wstring HudSignalLabel(const HudSignal& signal) {
     case HudSignalKind::Tp: name = L"TP"; break;
     case HudSignalKind::Cooldown: name = L"COOLDOWN"; break;
     case HudSignalKind::Buff: name = L"BUFF TEXT"; break;
-    case HudSignalKind::Consumable: name = L"CONSUMABLE?"; break;
+    case HudSignalKind::Consumable: name = L"FOOD / ITEM"; break;
     case HudSignalKind::Loadout: name = L"LOADOUT MENU"; break;
     case HudSignalKind::ItemSet: name = L"ITEM SET"; break;
     case HudSignalKind::ArmorSet: name = L"ARMOR SET"; break;
@@ -1110,6 +1198,11 @@ static std::wstring HudSignalLabel(const HudSignal& signal) {
             label += L"/";
             label += std::to_wstring(signal.secondary);
         }
+    }
+    if (signal.kind == HudSignalKind::Consumable) {
+        label += L" [";
+        label += ConsumableEffectLabel(signal.consumableProfile);
+        label += L"]";
     }
     label += signal.stableFrames >= 2 ? L" [repeat]" : L" [new]";
     return label;
