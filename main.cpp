@@ -532,6 +532,15 @@ static std::vector<LoadoutRow> ParseLoadoutRows(
             continue;
         }
 
+        if (row.kind == LoadoutRowKind::ItemSetSection ||
+            row.kind == LoadoutRowKind::ArmorSetSection) {
+            const auto numbers = ExtractHudNumbers(line.text);
+            const uint64_t maxSet = row.kind == LoadoutRowKind::ArmorSetSection ? 2 : 5;
+            if (!numbers.empty() && numbers.front() >= 1 && numbers.front() <= maxSet) {
+                row.setNumber = static_cast<int>(numbers.front());
+            }
+        }
+
         row.left = line.left;
         row.top = line.top;
         row.right = line.right;
