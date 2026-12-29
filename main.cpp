@@ -287,6 +287,7 @@ struct ConsumableState {
     int stableFrames = 1;
     ULONGLONG lastSeen = 0;
     std::wstring name;
+    bool visibleThisScan = false;
 };
 
 static constexpr ULONGLONG CONSUMABLE_STATE_TTL_MS = 5ull * 60ull * 1000ull;
@@ -692,6 +693,7 @@ static std::vector<ConsumableState> UpdateConsumableStates(
         state.bottom = line.bottom;
         state.lastSeen = now;
         state.name = line.text;
+        state.visibleThisScan = true;
 
         int bestDistance = INT_MAX;
         for (const auto& old : previous) {
@@ -738,7 +740,9 @@ static std::vector<ConsumableState> UpdateConsumableStates(
         }
 
         if (!replaced && updated.size() < 32) {
-            updated.push_back(old);
+            ConsumableState cached = old;
+            cached.visibleThisScan = false;
+            updated.push_back(std::move(cached));
         }
     }
 
@@ -750,7 +754,8 @@ static const ConsumableState* FindConsumableStateForLine(
     const std::vector<ConsumableState>& states
 ) {
     for (const auto& state : states) {
-        if (UpperAscii(state.name) == UpperAscii(line.text) &&
+        if (state.visibleThisScan &&
+            UpperAscii(state.name) == UpperAscii(line.text) &&
             state.left == line.left &&
             state.top == line.top &&
             state.right == line.right &&
@@ -3737,6 +3742,8 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
     size_t itemReadyCandidates = 0;
     size_t itemCooldownCandidates = 0;
     size_t itemUnstableCandidates = 0;
+    size_t liveItemRows = 0;
+    size_t cachedItemRows = 0;
     size_t weaponEntryCount = 0;
     size_t armorEntryCount = 0;
     size_t genericEntryCount = 0;
@@ -3755,6 +3762,9 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
     }
 
     for (const auto& item : consumableStates) {
+        if (item.visibleThisScan) ++liveItemRows;
+        else ++cachedItemRows;
+
         if (item.stableFrames < 2) {
             ++itemUnstableCandidates;
         }
@@ -3861,8 +3871,9 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         wchar_t itemInfo[220]{};
         swprintf_s(
             itemInfo,
-            L"FOOD SCAN: %zu known | ready? %zu | cooldown? %zu | unconfirmed %zu",
-            consumableStates.size(),
+            L"FOOD STATES: live %zu | saved %zu | ready? %zu | cooldown? %zu | new %zu",
+            liveItemRows,
+            cachedItemRows,
             itemReadyCandidates,
             itemCooldownCandidates,
             itemUnstableCandidates
