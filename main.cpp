@@ -218,7 +218,18 @@ enum class ConsumableProfileKind : int {
     Bravery,
     HelpFromVoid,
     RainingCloud,
-    FlamingMoon
+    FlamingMoon,
+    FaceSteak,
+    PapyrusSpaghetti,
+    ButterscochPie,
+    PopatoChisps,
+    TemmieFlakes,
+    HeartDonut,
+    SoulOfKindness,
+    SPotion,
+    HotCat,
+    XSoul,
+    SanzuBean
 };
 
 enum class HudSignalKind : int {
@@ -384,6 +395,9 @@ struct ConsumableEffectProfile {
     int damageReductionPercent = 0;
     int damageReductionSeconds = 0;
     bool attackPenaltyWhileCooldown = false;
+    int healFixedAmount = 0;
+    int attackPenaltyPercent = 0;
+    int jumpPowerBonus = 0;
 };
 
 // Cooldown values are intentionally not hard-coded: the available item
@@ -412,6 +426,61 @@ static const ConsumableEffectProfile* FindConsumableEffectProfile(
             ConsumableProfileKind::FlamingMoon,
             L"Flaming Moon Cookie",
             30, 0, 5, 10, 0, 0, 0, 0, false
+        },
+        {
+            ConsumableProfileKind::FaceSteak,
+            L"Face Steak",
+            0, 0, 0, 0, 0, 0, 0, 0, false, 5000
+        },
+        {
+            ConsumableProfileKind::PapyrusSpaghetti,
+            L"Papyrus Spagetti",
+            0, 0, 0, 0, 0, 0, 0, 0, false, 40000, 0, 4
+        },
+        {
+            ConsumableProfileKind::ButterscochPie,
+            L"Butterscoch Pie",
+            0, 0, 0, 0, 0, 0, 0, 0, false, 50000
+        },
+        {
+            ConsumableProfileKind::PopatoChisps,
+            L"Popato Chisps",
+            0, 0, 0, 0, 0, 0, 0, 0, false, 100000
+        },
+        {
+            ConsumableProfileKind::TemmieFlakes,
+            L"Temmie Flakes",
+            0, 0, 0, 0, 0, 0, 0, 0, false, 125000, 0, 5
+        },
+        {
+            ConsumableProfileKind::HeartDonut,
+            L"Heart Donut",
+            0, 0, 0, 0, 0, 0, 0, 0, false, 700000
+        },
+        {
+            ConsumableProfileKind::SoulOfKindness,
+            L"Soul of Kindness",
+            15, 0, 0, 0, 0, 0, 0, 0, false
+        },
+        {
+            ConsumableProfileKind::SPotion,
+            L"S.Potion",
+            45, 0, 0, 0, 0, 0, 0, 0, false, 0, 15
+        },
+        {
+            ConsumableProfileKind::HotCat,
+            L"Hot Cat",
+            0, 10, 0, 0, 0, 0, 0, 0, false, 500
+        },
+        {
+            ConsumableProfileKind::XSoul,
+            L"X Soul",
+            50, 0, 0, 0, 0, 0, 0, 0, false
+        },
+        {
+            ConsumableProfileKind::SanzuBean,
+            L"Sanzu Bean",
+            90, 0, 0, 0, 0, 0, 0, 0, false
         }
     };
 
@@ -440,6 +509,28 @@ static std::wstring ConsumableEffectLabel(ConsumableProfileKind kind) {
         return L"HEAL 200% OVER 8s; DAMAGE HALVED DURING COOLDOWN";
     case ConsumableProfileKind::FlamingMoon:
         return L"COST 10% HP; HEAL 30% OVER 5s";
+    case ConsumableProfileKind::FaceSteak:
+        return L"HEAL 5,000 HP";
+    case ConsumableProfileKind::PapyrusSpaghetti:
+        return L"HEAL 40,000 HP; JUMP +4";
+    case ConsumableProfileKind::ButterscochPie:
+        return L"HEAL 50,000 HP";
+    case ConsumableProfileKind::PopatoChisps:
+        return L"HEAL 100,000 HP";
+    case ConsumableProfileKind::TemmieFlakes:
+        return L"HEAL 125,000 HP; JUMP +5";
+    case ConsumableProfileKind::HeartDonut:
+        return L"HEAL 700,000 HP";
+    case ConsumableProfileKind::SoulOfKindness:
+        return L"HEAL 15% MAX HP";
+    case ConsumableProfileKind::SPotion:
+        return L"HEAL 45% MAX HP; DAMAGE DEALT -15%";
+    case ConsumableProfileKind::HotCat:
+        return L"HEAL 500 + 10% MISSING HP";
+    case ConsumableProfileKind::XSoul:
+        return L"HEAL 50% MAX HP";
+    case ConsumableProfileKind::SanzuBean:
+        return L"HEAL 90% MAX HP";
     default:
         return L"EFFECT NOT VERIFIED";
     }
@@ -475,8 +566,16 @@ static bool IsKnownConsumableName(const std::wstring& text) {
         L"S.POTION",
         L"HOT CAT",
         L"HEART DONUT",
+        L"FACE STEAK",
+        L"BUTTERSCOTCH PIE",
+        L"BUTTERSCOCH PIE",
+        L"POPATO CHISPS",
         L"ASTRONAUT FOOD",
+        L"LANCER COOKIE",
+        L"DARK CANDY",
         L"PAPYRUS SPAGHETTI",
+        L"PAPYRUS SPAGETTI",
+        L"PAPYRUS SPAGETTI",
         L"LEGENDARY HERO",
         L"NICE CREAM",
         L"MONSTER CANDY",
