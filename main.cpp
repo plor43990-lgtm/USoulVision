@@ -1194,6 +1194,104 @@ static bool TryUseFoodKey(WORD configuredKey) {
     return SendGameKeyTap(configuredKey);
 }
 
+static WORD KeyNameToVirtualKey(const std::wstring& key) {
+    if (key.size() == 1) {
+        const wchar_t ch = key[0];
+        if ((ch >= L'A' && ch <= L'Z') ||
+            (ch >= L'0' && ch <= L'9')) {
+            return static_cast<WORD>(ch);
+        }
+        return 0;
+    }
+
+    if (key.size() >= 2 && key[0] == L'F') {
+        int value = 0;
+        for (size_t i = 1; i < key.size(); ++i) {
+            if (key[i] < L'0' || key[i] > L'9') return 0;
+            value = value * 10 + static_cast<int>(key[i] - L'0');
+        }
+        if (value >= 1 && value <= 12) {
+            return static_cast<WORD>(VK_F1 + value - 1);
+        }
+        return 0;
+    }
+
+    if (key == L"SPACE" || key == L"SPACEBAR") return VK_SPACE;
+    if (key == L"SHIFT") return VK_SHIFT;
+    if (key == L"LEFT SHIFT") return VK_LSHIFT;
+    if (key == L"RIGHT SHIFT") return VK_RSHIFT;
+    if (key == L"CTRL" || key == L"CONTROL") return VK_CONTROL;
+    if (key == L"LEFT CTRL" || key == L"LEFT CONTROL") return VK_LCONTROL;
+    if (key == L"RIGHT CTRL" || key == L"RIGHT CONTROL") return VK_RCONTROL;
+    if (key == L"ALT") return VK_MENU;
+    if (key == L"LEFT ALT") return VK_LMENU;
+    if (key == L"RIGHT ALT") return VK_RMENU;
+    if (key == L"TAB") return VK_TAB;
+    if (key == L"ENTER" || key == L"RETURN") return VK_RETURN;
+    if (key == L"ESC" || key == L"ESCAPE") return VK_ESCAPE;
+    if (key == L"BACKSPACE") return VK_BACK;
+    if (key == L"DELETE") return VK_DELETE;
+    if (key == L"INSERT") return VK_INSERT;
+    if (key == L"HOME") return VK_HOME;
+    if (key == L"END") return VK_END;
+    if (key == L"PAGEUP") return VK_PRIOR;
+    if (key == L"PAGEDOWN") return VK_NEXT;
+    if (key == L"UP") return VK_UP;
+    if (key == L"DOWN") return VK_DOWN;
+    if (key == L"LEFT") return VK_LEFT;
+    if (key == L"RIGHT") return VK_RIGHT;
+    return 0;
+}
+
+static WORD GetStableDetectedKey(
+    KeybindActionKind kind,
+    size_t ordinal
+) {
+    std::vector<KeybindBinding> bindings;
+    const ULONGLONG now = GetTickCount64();
+
+    {
+        std::lock_guard<std::mutex> lock(g_ocrResultsMutex);
+        if (!g_keybindSnapshot.visible ||
+            g_keybindSnapshot.lastSeen == 0 ||
+            now - g_keybindSnapshot.lastSeen > 6000) {
+            return 0;
+        }
+        bindings = g_keybindSnapshot.bindings;
+    }
+
+    size_t found = 0;
+    for (const auto& binding : bindings) {
+        if (binding.kind != kind || binding.stableFrames < 2 ||
+            now - binding.lastSeen > 6000) {
+            continue;
+        }
+        if (found++ == ordinal) {
+            return KeyNameToVirtualKey(binding.key);
+        }
+    }
+    return 0;
+}
+
+// These helpers deliberately require a repeated OCR match before sending a
+// configured key. They are primitives for the later combat scheduler, not an
+// always-on spam loop.
+static bool TryUseDetectedSkill(size_t ordinal = 0) {
+    return TryUseSkillKey(GetStableDetectedKey(KeybindActionKind::Skill, ordinal));
+}
+
+static bool TryUseDetectedSpecial(size_t ordinal = 0) {
+    return TryUseSkillKey(GetStableDetectedKey(KeybindActionKind::Special, ordinal));
+}
+
+static bool TryUseDetectedFood(size_t ordinal = 0) {
+    return TryUseFoodKey(GetStableDetectedKey(KeybindActionKind::Food, ordinal));
+}
+
+static bool TryUseDetectedItem(size_t ordinal = 0) {
+    return TryUseFoodKey(GetStableDetectedKey(KeybindActionKind::Item, ordinal));
+}
+
 
 static void OcrWorker() {
     bool apartmentInitialized = false;
