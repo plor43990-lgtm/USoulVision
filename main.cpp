@@ -529,7 +529,7 @@ static const ConsumableEffectProfile* FindConsumableEffectProfile(
     }
 
     // Accept the spelling used by the in-game recovery item list and OCR variants.
-    const auto findByKind = [&profiles](ConsumableProfileKind kind)
+    const auto findByKind = [](ConsumableProfileKind kind)
         -> const ConsumableEffectProfile* {
         for (const auto& profile : profiles) {
             if (profile.kind == kind) return &profile;
