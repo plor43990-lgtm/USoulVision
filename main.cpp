@@ -675,11 +675,13 @@ static bool IsKnownKeyToken(const std::wstring& token) {
     }
 
     static const wchar_t* namedKeys[] = {
-        L"SPACE", L"SHIFT", L"CTRL", L"CONTROL", L"ALT",
+        L"SPACE", L"SPACEBAR", L"SHIFT", L"CTRL", L"CONTROL", L"ALT",
+        L"LEFT SHIFT", L"RIGHT SHIFT", L"LEFT CTRL", L"RIGHT CTRL",
+        L"LEFT CONTROL", L"RIGHT CONTROL", L"LEFT ALT", L"RIGHT ALT",
         L"TAB", L"ENTER", L"RETURN", L"ESC", L"ESCAPE",
         L"BACKSPACE", L"DELETE", L"INSERT", L"HOME", L"END",
         L"PAGEUP", L"PAGEDOWN", L"UP", L"DOWN", L"LEFT", L"RIGHT",
-        L"MOUSE1", L"MOUSE2", L"LMB", L"RMB"
+        L"MOUSE1", L"MOUSE2", L"LMB", L"RMB", L"CAPSLOCK"
     };
     for (const auto* key : namedKeys) {
         if (token == key) return true;
@@ -708,9 +710,11 @@ static std::wstring ExtractTrailingKeyToken(const std::wstring& source) {
     if (tokens.empty()) return L"";
 
     std::wstring key = tokens.back();
-    if (key == L"SHIFT" && tokens.size() >= 2 &&
+    if (tokens.size() >= 2 &&
         (tokens[tokens.size() - 2] == L"LEFT" ||
-         tokens[tokens.size() - 2] == L"RIGHT")) {
+         tokens[tokens.size() - 2] == L"RIGHT") &&
+        (key == L"SHIFT" || key == L"CTRL" ||
+         key == L"CONTROL" || key == L"ALT")) {
         key = tokens[tokens.size() - 2] + L" " + key;
     }
 
