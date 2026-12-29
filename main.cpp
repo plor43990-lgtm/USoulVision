@@ -1133,7 +1133,8 @@ static std::vector<HudSignal> ParseHudSignals(
             kind != HudSignalKind::WeaponSlot &&
             kind != HudSignalKind::ArmorSlot &&
             kind != HudSignalKind::Equipped &&
-            kind != HudSignalKind::EmptySlot) {
+            kind != HudSignalKind::EmptySlot &&
+            !(kind == HudSignalKind::Cooldown && line.redTextCandidate)) {
             continue;
         }
 
@@ -1145,7 +1146,7 @@ static std::vector<HudSignal> ParseHudSignals(
         signal.bottom = line.bottom;
         signal.lastSeen = now;
         signal.sourceText = line.text;
-        if (kind == HudSignalKind::Consumable) {
+        if (IsKnownConsumableName(line.text)) {
             const auto* profile = FindConsumableEffectProfile(line.text);
             if (profile) {
                 signal.consumableProfile = profile->kind;
