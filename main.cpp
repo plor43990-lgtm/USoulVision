@@ -458,6 +458,7 @@ static bool IsKnownConsumableName(const std::wstring& text) {
     static const wchar_t* names[] = {
         L"MULTIVERSAL SOUL OF BRAVERY",
         L"MULTIVERSE SOUL OF BRAVERY",
+        L"MULITVERSAL SOUL OF BRAVERY",
         L"HELP FROM THE VOID",
         L"RAINING CLOUD COOKIE",
         L"FLAMING MOON COOKIE",
