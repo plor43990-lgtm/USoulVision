@@ -271,6 +271,26 @@ struct HudSignal {
     bool inferredCooldownByColor = false;
 };
 
+enum class ConsumableAvailability : int {
+    Unknown = 0,
+    ReadyCandidate,
+    CooldownCandidate
+};
+
+struct ConsumableState {
+    ConsumableProfileKind kind = ConsumableProfileKind::Unknown;
+    ConsumableAvailability availability = ConsumableAvailability::Unknown;
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    int stableFrames = 1;
+    ULONGLONG lastSeen = 0;
+    std::wstring name;
+};
+
+static constexpr ULONGLONG CONSUMABLE_STATE_TTL_MS = 5ull * 60ull * 1000ull;
+
 // A loadout snapshot groups OCR rows into sections. It never clicks or changes
 // equipment; it only records what the menu visibly presents.
 enum class LoadoutRowKind : int {
@@ -647,6 +667,115 @@ static bool IsKnownConsumableName(const std::wstring& text) {
         if (HasHudPhrase(text, name)) return true;
     }
     return false;
+}
+
+static std::vector<ConsumableState> UpdateConsumableStates(
+    const std::vector<OcrOverlayLine>& lines,
+    const std::vector<ConsumableState>& previous
+) {
+    const ULONGLONG now = GetTickCount64();
+    std::vector<ConsumableState> updated;
+    updated.reserve(std::min<size_t>(previous.size() + lines.size(), 48));
+
+    for (const auto& line : lines) {
+        if (!IsKnownConsumableName(line.text)) continue;
+
+        const auto* profile = FindConsumableEffectProfile(line.text);
+        ConsumableState state{};
+        state.kind = profile ? profile->kind : ConsumableProfileKind::Unknown;
+        state.availability = line.redTextCandidate
+            ? ConsumableAvailability::CooldownCandidate
+            : ConsumableAvailability::ReadyCandidate;
+        state.left = line.left;
+        state.top = line.top;
+        state.right = line.right;
+        state.bottom = line.bottom;
+        state.lastSeen = now;
+        state.name = line.text;
+
+        int bestDistance = INT_MAX;
+        for (const auto& old : previous) {
+            if (old.kind != state.kind ||
+                UpperAscii(old.name) != UpperAscii(state.name) ||
+                now - old.lastSeen > CONSUMABLE_STATE_TTL_MS) {
+                continue;
+            }
+
+            const int oldX = (old.left + old.right) / 2;
+            const int oldY = (old.top + old.bottom) / 2;
+            const int newX = (state.left + state.right) / 2;
+            const int newY = (state.top + state.bottom) / 2;
+            const int dx = std::abs(oldX - newX);
+            const int dy = std::abs(oldY - newY);
+            if (dx > 120 || dy > 55) continue;
+
+            const int distance = dx + dy * 2;
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                state.stableFrames =
+                    old.availability == state.availability
+                    ? std::min(old.stableFrames + 1, 99)
+                    : 1;
+            }
+        }
+
+        updated.push_back(std::move(state));
+        if (updated.size() >= 32) break;
+    }
+
+    // Preserve the last known item states after the backpack closes or a
+    // single OCR pass misses an item. Every state expires after five minutes.
+    for (const auto& old : previous) {
+        if (now - old.lastSeen > CONSUMABLE_STATE_TTL_MS) continue;
+
+        bool replaced = false;
+        for (const auto& current : updated) {
+            if (current.kind == old.kind &&
+                UpperAscii(current.name) == UpperAscii(old.name)) {
+                replaced = true;
+                break;
+            }
+        }
+
+        if (!replaced && updated.size() < 32) {
+            updated.push_back(old);
+        }
+    }
+
+    return updated;
+}
+
+static const ConsumableState* FindConsumableStateForLine(
+    const OcrOverlayLine& line,
+    const std::vector<ConsumableState>& states
+) {
+    for (const auto& state : states) {
+        if (UpperAscii(state.name) == UpperAscii(line.text) &&
+            state.left == line.left &&
+            state.top == line.top &&
+            state.right == line.right &&
+            state.bottom == line.bottom) {
+            return &state;
+        }
+    }
+    return nullptr;
+}
+
+static std::wstring ConsumableStateLabel(const ConsumableState& state) {
+    std::wstring label;
+    switch (state.availability) {
+    case ConsumableAvailability::ReadyCandidate:
+        label = L"ITEM READY?";
+        break;
+    case ConsumableAvailability::CooldownCandidate:
+        label = L"ITEM COOLDOWN?";
+        break;
+    default:
+        label = L"ITEM STATUS?";
+        break;
+    }
+    label += state.stableFrames >= 2 ? L" [stable]" : L" [new]";
+    return label;
 }
 
 static std::vector<uint64_t> ExtractHudNumbers(const std::wstring& text) {
@@ -1433,6 +1562,7 @@ static std::wstring HudSignalLabel(const HudSignal& signal) {
 
 
 static std::vector<HudSignal> g_hudSignals;
+static std::vector<ConsumableState> g_consumableStates;
 static LoadoutSnapshot g_loadoutSnapshot;
 static KeybindSnapshot g_keybindSnapshot;
 
@@ -1785,6 +1915,10 @@ static void OcrWorker() {
                 {
                     std::lock_guard<std::mutex> lock(g_ocrResultsMutex);
                     g_hudSignals = ParseHudSignals(lines, g_hudSignals);
+                    g_consumableStates = UpdateConsumableStates(
+                        lines,
+                        g_consumableStates
+                    );
                     bool loadoutMenuVisible = false;
                     auto scannedLoadoutRows = ParseLoadoutRows(
                         lines,
@@ -3564,6 +3698,7 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
 
     std::vector<OcrOverlayLine> lines;
     std::vector<HudSignal> signals;
+    std::vector<ConsumableState> consumableStates;
     LoadoutSnapshot loadoutSnapshot;
     KeybindSnapshot keybindSnapshot;
     ULONGLONG lastResult = 0;
@@ -3575,6 +3710,7 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         std::lock_guard<std::mutex> lock(g_ocrResultsMutex);
         lines = g_ocrLines;
         signals = g_hudSignals;
+        consumableStates = g_consumableStates;
         loadoutSnapshot = g_loadoutSnapshot;
         keybindSnapshot = g_keybindSnapshot;
         lastResult = g_ocrLastResult;
@@ -3598,6 +3734,9 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
     size_t armorSlotCount = 0;
     size_t equippedCount = 0;
     size_t emptySlotCount = 0;
+    size_t itemReadyCandidates = 0;
+    size_t itemCooldownCandidates = 0;
+    size_t itemUnstableCandidates = 0;
     size_t weaponEntryCount = 0;
     size_t armorEntryCount = 0;
     size_t genericEntryCount = 0;
@@ -3612,6 +3751,18 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
              row.kind == LoadoutRowKind::ArmorEntryCandidate ||
              row.kind == LoadoutRowKind::UnknownEntryCandidate)) {
             ++stableEntryCount;
+        }
+    }
+
+    for (const auto& item : consumableStates) {
+        if (item.stableFrames < 2) {
+            ++itemUnstableCandidates;
+        }
+        else if (item.availability == ConsumableAvailability::ReadyCandidate) {
+            ++itemReadyCandidates;
+        }
+        else if (item.availability == ConsumableAvailability::CooldownCandidate) {
+            ++itemCooldownCandidates;
         }
     }
 
@@ -3706,6 +3857,22 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         SetTextColor(hdc, previousColor);
     }
 
+    if (!consumableStates.empty()) {
+        wchar_t itemInfo[220]{};
+        swprintf_s(
+            itemInfo,
+            L"FOOD SCAN: %zu known | ready? %zu | cooldown? %zu | unconfirmed %zu",
+            consumableStates.size(),
+            itemReadyCandidates,
+            itemCooldownCandidates,
+            itemUnstableCandidates
+        );
+        const COLORREF previousColor = SetTextColor(hdc, RGB(110, 225, 190));
+        TextOutW(hdc, preview.left + 8, preview.top + 65,
+            itemInfo, static_cast<int>(wcslen(itemInfo)));
+        SetTextColor(hdc, previousColor);
+    }
+
     if (keybindSnapshot.lastSeen != 0 &&
         GetTickCount64() - keybindSnapshot.lastSeen <= KEYBIND_CACHE_TTL_MS) {
         size_t skillKeys = 0, specialKeys = 0, foodKeys = 0, itemKeys = 0;
@@ -3748,13 +3915,18 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         const HudSignal* signal = FindHudSignalForLine(line, signals);
         const LoadoutRow* loadoutRow = FindLoadoutRowForLine(line, loadoutSnapshot.rows);
         const KeybindBinding* keybind = FindKeybindForLine(line, keybindSnapshot.bindings);
-        const COLORREF color = keybind
-            ? RGB(140, 215, 255)
-            : (loadoutRow
-                ? LoadoutRowColor(loadoutRow->kind)
-                : (signal
-                    ? HudSignalColor(signal->kind)
-                    : (line.redTextCandidate ? RGB(255, 95, 95) : RGB(255, 190, 40))));
+        const ConsumableState* itemState =
+            FindConsumableStateForLine(line, consumableStates);
+        const COLORREF color = itemState
+            ? (itemState->availability == ConsumableAvailability::CooldownCandidate
+                ? RGB(255, 95, 95) : RGB(110, 235, 155))
+            : (keybind
+                ? RGB(140, 215, 255)
+                : (loadoutRow
+                    ? LoadoutRowColor(loadoutRow->kind)
+                    : (signal
+                        ? HudSignalColor(signal->kind)
+                        : (line.redTextCandidate ? RGB(255, 95, 95) : RGB(255, 190, 40))));
 
         HPEN pen = CreatePen(PS_DOT, signal ? 2 : 1, color);
         HGDIOBJ oldPen = SelectObject(hdc, pen);
@@ -3771,7 +3943,11 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         if (line.redTextCandidate && !signal) {
             displayText = L"RED TEXT? ";
         }
-        if (keybind) {
+        if (itemState) {
+            displayText = ConsumableStateLabel(*itemState);
+            displayText += L" | ";
+        }
+        else if (keybind) {
             displayText = KeybindLabel(*keybind);
             displayText += L" | ";
         }
