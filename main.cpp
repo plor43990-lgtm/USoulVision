@@ -1758,6 +1758,9 @@ static std::vector<HudSignal> ParseHudSignals(
                 (signal.kind == HudSignalKind::Hp &&
                  signal.hpSubject != HpSignalSubject::Unknown &&
                  old.hpSubject != signal.hpSubject) ||
+                ((signal.kind == HudSignalKind::BossName ||
+                  (signal.kind == HudSignalKind::Hp && !signal.bossName.empty())) &&
+                 old.bossName != signal.bossName) ||
                 now - old.lastSeen > 5000) {
                 continue;
             }
@@ -4103,6 +4106,8 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
     size_t armorSlotCount = 0;
     size_t equippedCount = 0;
     size_t emptySlotCount = 0;
+    size_t bossNameCount = 0;
+    size_t stableBossNameCount = 0;
     size_t itemReadyCandidates = 0;
     size_t itemCooldownCandidates = 0;
     size_t itemUnstableCandidates = 0;
@@ -4169,6 +4174,10 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         case HudSignalKind::ArmorSlot: ++armorSlotCount; break;
         case HudSignalKind::Equipped: ++equippedCount; break;
         case HudSignalKind::EmptySlot: ++emptySlotCount; break;
+        case HudSignalKind::BossName:
+            ++bossNameCount;
+            if (signal.stableFrames >= 3) ++stableBossNameCount;
+            break;
         }
     }
 
@@ -4191,13 +4200,15 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
             (GetTickCount64() - lastResult) / 1000;
         swprintf_s(
             info,
-            L"OCR %zu | HP %zu stable %zu [P%zu B%zu ?%zu] | LV %zu TP %zu CD %zu BUFF %zu FOOD %zu | LOADOUT %zu SLOTS %zu | W %zu A %zu EQ %zu EMPTY %zu | %lu ms | %llu s",
+            L"OCR %zu | HP %zu stable %zu [P%zu B%zu ?%zu] | BOSSES %zu/%zu | LV %zu TP %zu CD %zu BUFF %zu FOOD %zu | LOADOUT %zu SLOTS %zu | W %zu A %zu EQ %zu EMPTY %zu | %lu ms | %llu s",
             lines.size(),
             hpCount,
             stableHpCount,
             playerHpCount,
             bossHpCount,
             unknownHpCount,
+            bossNameCount,
+            stableBossNameCount,
             levelCount,
             tpCount,
             cooldownCount,
