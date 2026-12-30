@@ -258,7 +258,8 @@ enum class HudSignalKind : int {
     WeaponSlot,
     ArmorSlot,
     Equipped,
-    EmptySlot
+    EmptySlot,
+    BossName
 };
 
 struct HudSignal {
@@ -275,6 +276,7 @@ struct HudSignal {
     std::wstring sourceText;
     ConsumableProfileKind consumableProfile = ConsumableProfileKind::Unknown;
     HpSignalSubject hpSubject = HpSignalSubject::Unknown;
+    std::wstring bossName;
     bool inferredCooldownByColor = false;
 };
 
@@ -641,6 +643,25 @@ static bool IsHudOnlyText(const std::wstring& text) {
         HasHudWord(text, L"SETTINGS") ||
         HasHudWord(text, L"CLOSE") ||
         HasHudWord(text, L"BACK");
+}
+
+static const wchar_t* MatchKnownBossName(const std::wstring& text) {
+    const std::wstring upper = UpperAscii(text);
+
+    // Check multi-word names before their shorter components.
+    if (HasHudPhrase(upper, L"STRONGY SANS")) return L"Strongy Sans";
+    if (HasHudPhrase(upper, L"WATERCOOLER") ||
+        HasHudPhrase(upper, L"WATER COOLER")) return L"Watercooler";
+    if (HasHudPhrase(upper, L"VICABELL")) return L"Vicabell";
+    if (HasHudPhrase(upper, L"BOB TEMMIE")) return L"Bob Temmie";
+    if (HasHudPhrase(upper, L"OOF HEAD")) return L"OOF Head";
+    if (HasHudPhrase(upper, L"GASTER X 10")) return L"Gaster X 10%";
+    if (HasHudPhrase(upper, L"UNDYNE ULTRA")) return L"Undyne Ultra";
+    if (HasHudPhrase(upper, L"SUS AMONGUS") ||
+        HasHudPhrase(upper, L"SUS AMONG US")) return L"Sus Amongus";
+    if (HasHudWord(upper, L"TEMMIE")) return L"Temmie";
+    if (HasHudWord(upper, L"ENDO")) return L"Endo";
+    return nullptr;
 }
 
 static bool IsKnownConsumableName(const std::wstring& text) {
@@ -1597,6 +1618,7 @@ static std::vector<HudSignal> ParseHudSignals(
 
     for (const auto& line : lines) {
         const std::wstring upper = UpperAscii(line.text);
+        const wchar_t* matchedBossName = MatchKnownBossName(upper);
         HudSignalKind kind{};
         bool recognized = false;
 
@@ -1663,6 +1685,10 @@ static std::vector<HudSignal> ParseHudSignals(
             kind = HudSignalKind::EmptySlot;
             recognized = true;
         }
+        else if (matchedBossName) {
+            kind = HudSignalKind::BossName;
+            recognized = true;
+        }
 
         if (!recognized) {
             continue;
@@ -1680,6 +1706,7 @@ static std::vector<HudSignal> ParseHudSignals(
             kind != HudSignalKind::ArmorSlot &&
             kind != HudSignalKind::Equipped &&
             kind != HudSignalKind::EmptySlot &&
+            kind != HudSignalKind::BossName &&
             !(kind == HudSignalKind::Cooldown && line.redTextCandidate)) {
             continue;
         }
@@ -1692,14 +1719,19 @@ static std::vector<HudSignal> ParseHudSignals(
         signal.bottom = line.bottom;
         signal.lastSeen = now;
         signal.sourceText = line.text;
+        if (matchedBossName) {
+            signal.bossName = matchedBossName;
+        }
         if (kind == HudSignalKind::Hp) {
-            if (HasHudWord(upper, L"BOSS") || HasHudWord(upper, L"ENEMY")) {
-                signal.hpSubject = HpSignalSubject::Boss;
-            }
-            else if (HasHudWord(upper, L"PLAYER") ||
+            if (HasHudWord(upper, L"PLAYER") ||
                 HasHudPhrase(upper, L"YOUR HP") ||
                 HasHudPhrase(upper, L"YOUR HEALTH")) {
                 signal.hpSubject = HpSignalSubject::Player;
+            }
+            else if (HasHudWord(upper, L"BOSS") ||
+                HasHudWord(upper, L"ENEMY") ||
+                matchedBossName) {
+                signal.hpSubject = HpSignalSubject::Boss;
             }
         }
         if (IsKnownConsumableName(line.text)) {
@@ -1722,7 +1754,10 @@ static std::vector<HudSignal> ParseHudSignals(
         // Stability means the same kind of signal appeared near the same
         // screen location in consecutive OCR results; the value may change.
         for (const auto& old : previous) {
-            if (old.kind != signal.kind || now - old.lastSeen > 5000) {
+            if (old.kind != signal.kind ||
+                (signal.kind == HudSignalKind::Hp &&
+                 old.hpSubject != signal.hpSubject) ||
+                now - old.lastSeen > 5000) {
                 continue;
             }
             const int oldCenterX = (old.left + old.right) / 2;
@@ -1739,6 +1774,49 @@ static std::vector<HudSignal> ParseHudSignals(
         parsed.push_back(std::move(signal));
         if (parsed.size() >= 32) {
             break;
+        }
+    }
+
+    // If the title and HP are separate OCR rows, associate an HP row only
+    // with a repeated known boss title directly above/near that bar.
+    for (auto& hp : parsed) {
+        if (hp.kind != HudSignalKind::Hp ||
+            hp.hpSubject != HpSignalSubject::Unknown ||
+            hp.stableFrames < 2) {
+            continue;
+        }
+
+        const int hpCenterX = (hp.left + hp.right) / 2;
+        const int hpCenterY = (hp.top + hp.bottom) / 2;
+        int bestScore = INT_MAX;
+        const HudSignal* bestBossName = nullptr;
+
+        for (const auto& boss : parsed) {
+            if (boss.kind != HudSignalKind::BossName ||
+                boss.stableFrames < 3 ||
+                boss.bossName.empty()) {
+                continue;
+            }
+
+            const int bossCenterX = (boss.left + boss.right) / 2;
+            const int bossCenterY = (boss.top + boss.bottom) / 2;
+            const int dx = std::abs(hpCenterX - bossCenterX);
+            const int dy = hpCenterY - bossCenterY;
+
+            if (dx > 260 || dy < -35 || dy > 170) {
+                continue;
+            }
+
+            const int score = dx + dy * 2;
+            if (score < bestScore) {
+                bestScore = score;
+                bestBossName = &boss;
+            }
+        }
+
+        if (bestBossName) {
+            hp.hpSubject = HpSignalSubject::Boss;
+            hp.bossName = bestBossName->bossName;
         }
     }
 
@@ -1774,6 +1852,7 @@ static COLORREF HudSignalColor(HudSignalKind kind) {
     case HudSignalKind::ArmorSlot: return RGB(255, 175, 115);
     case HudSignalKind::Equipped: return RGB(110, 240, 140);
     case HudSignalKind::EmptySlot: return RGB(170, 170, 170);
+    case HudSignalKind::BossName: return RGB(245, 120, 230);
     default: return RGB(255, 190, 40);
     }
 }
@@ -1805,9 +1884,22 @@ static std::wstring HudSignalLabel(const HudSignal& signal) {
     case HudSignalKind::ArmorSlot: name = L"ARMOR"; break;
     case HudSignalKind::Equipped: name = L"EQUIPPED"; break;
     case HudSignalKind::EmptySlot: name = L"EMPTY SLOT"; break;
+    case HudSignalKind::BossName: name = L"BOSS NAME?"; break;
     }
 
     std::wstring label(name);
+    if (signal.kind == HudSignalKind::BossName && !signal.bossName.empty()) {
+        label += L" ";
+        label += signal.bossName;
+        label += signal.stableFrames >= 3 ? L" [stable]" : L" [candidate]";
+    }
+    else if (signal.kind == HudSignalKind::Hp &&
+        signal.hpSubject == HpSignalSubject::Boss &&
+        !signal.bossName.empty()) {
+        label += L" [";
+        label += signal.bossName;
+        label += L"]";
+    }
     const bool hasNumericValue =
         signal.kind == HudSignalKind::Hp ||
         signal.kind == HudSignalKind::Level ||
