@@ -1756,6 +1756,7 @@ static std::vector<HudSignal> ParseHudSignals(
         for (const auto& old : previous) {
             if (old.kind != signal.kind ||
                 (signal.kind == HudSignalKind::Hp &&
+                 signal.hpSubject != HpSignalSubject::Unknown &&
                  old.hpSubject != signal.hpSubject) ||
                 now - old.lastSeen > 5000) {
                 continue;
