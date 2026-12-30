@@ -757,6 +757,188 @@ static std::vector<ConsumableState> UpdateConsumableStates(
     return updated;
 }
 
+enum class FoodPlanStatus : int {
+    WaitingForPlayerHp = 0,
+    WaitingForBossHp,
+    PlayerHealthy,
+    NoFreshReadyFood,
+    HealingCandidate
+};
+
+struct FoodPlan {
+    FoodPlanStatus status = FoodPlanStatus::WaitingForPlayerHp;
+    int playerHpPercent = -1;
+    uint64_t expectedHeal = 0;
+    uint64_t missingHp = 0;
+    bool healingOverTime = false;
+    bool hasAttackTradeoff = false;
+    std::wstring itemName;
+    std::wstring effect;
+};
+
+static FoodPlan BuildFoodPlan(
+    const std::vector<HudSignal>& signals,
+    const std::vector<ConsumableState>& itemStates
+) {
+    FoodPlan plan{};
+    const HudSignal* playerHp = nullptr;
+    const HudSignal* bossHp = nullptr;
+    const ULONGLONG now = GetTickCount64();
+
+    // Only explicit, repeated HP labels are allowed into the food planner.
+    for (const auto& signal : signals) {
+        if (signal.kind != HudSignalKind::Hp ||
+            signal.stableFrames < 2 ||
+            !signal.hasSecondary ||
+            signal.primary == 0 ||
+            signal.secondary == 0 ||
+            signal.primary > signal.secondary) {
+            continue;
+        }
+
+        if (signal.hpSubject == HpSignalSubject::Player &&
+            (!playerHp || signal.lastSeen > playerHp->lastSeen)) {
+            playerHp = &signal;
+        }
+        else if (signal.hpSubject == HpSignalSubject::Boss &&
+            (!bossHp || signal.lastSeen > bossHp->lastSeen)) {
+            bossHp = &signal;
+        }
+    }
+
+    if (!playerHp) {
+        plan.status = FoodPlanStatus::WaitingForPlayerHp;
+        return plan;
+    }
+
+    const uint64_t currentHp = playerHp->primary;
+    const uint64_t maxHp = playerHp->secondary;
+    plan.playerHpPercent = static_cast<int>(
+        std::min<uint64_t>(100, (currentHp * 100) / maxHp)
+    );
+    plan.missingHp = maxHp - currentHp;
+
+    // Never consume healing items just because the backpack is open.
+    if (plan.playerHpPercent >= 85 || plan.missingHp == 0) {
+        plan.status = FoodPlanStatus::PlayerHealthy;
+        return plan;
+    }
+
+    // Only plan food use during a fight with an explicitly labelled boss HP bar.
+    if (!bossHp || bossHp->primary == 0) {
+        plan.status = FoodPlanStatus::WaitingForBossHp;
+        return plan;
+    }
+
+    constexpr ULONGLONG FOOD_STATUS_FRESH_MS = 45000;
+    double bestScore = -1.0;
+    const ConsumableEffectProfile* bestProfile = nullptr;
+    uint64_t bestExpectedHeal = 0;
+
+    for (const auto& state : itemStates) {
+        if (state.stableFrames < 2 ||
+            state.availability != ConsumableAvailability::ReadyCandidate ||
+            state.lastSeen == 0 ||
+            now - state.lastSeen > FOOD_STATUS_FRESH_MS) {
+            continue;
+        }
+
+        const auto* profile = FindConsumableEffectProfile(state.name);
+        if (!profile) {
+            continue;
+        }
+
+        const uint64_t fixedHeal = static_cast<uint64_t>(
+            std::max(0, profile->healFixedAmount)
+        );
+        const uint64_t maxHpHeal =
+            maxHp * static_cast<uint64_t>(std::max(0, profile->healMaxHpPercent)) / 100;
+        const uint64_t missingHpHeal =
+            plan.missingHp * static_cast<uint64_t>(std::max(0, profile->healMissingHpPercent)) / 100;
+        const uint64_t expectedHeal = fixedHeal + maxHpHeal + missingHpHeal;
+
+        if (expectedHeal == 0) {
+            continue;
+        }
+
+        const uint64_t hpCost =
+            maxHp * static_cast<uint64_t>(std::max(0, profile->hpCostPercent)) / 100;
+
+        // Don't suggest an HP-sacrifice item if its cost could put the player
+        // close to death before the healing-over-time finishes.
+        if (hpCost > 0 &&
+            currentHp <= hpCost + maxHp * 10 / 100) {
+            continue;
+        }
+
+        const uint64_t usefulHeal = std::min(expectedHeal, plan.missingHp);
+        const uint64_t overheal = expectedHeal - usefulHeal;
+        const uint64_t damagePenalty =
+            maxHp * static_cast<uint64_t>(std::max(0, profile->attackPenaltyPercent)) / 100;
+        const uint64_t damageBuffBonus =
+            maxHp * static_cast<uint64_t>(std::max(0, profile->attackBuffPercent)) / 200;
+        const uint64_t defenseBonus =
+            maxHp * static_cast<uint64_t>(std::max(0, profile->damageReductionPercent)) / 400;
+
+        // Favor enough healing with less waste. Attack penalties matter, but
+        // are discounted at critical HP because surviving takes priority.
+        const double penaltyWeight = plan.playerHpPercent <= 20 ? 0.20 : 0.65;
+        const double score =
+            static_cast<double>(usefulHeal) -
+            static_cast<double>(overheal) * 0.50 -
+            static_cast<double>(damagePenalty) * penaltyWeight -
+            static_cast<double>(hpCost) +
+            static_cast<double>(damageBuffBonus + defenseBonus);
+
+        if (score > bestScore) {
+            bestScore = score;
+            bestProfile = profile;
+            bestExpectedHeal = expectedHeal;
+        }
+    }
+
+    if (!bestProfile) {
+        plan.status = FoodPlanStatus::NoFreshReadyFood;
+        return plan;
+    }
+
+    plan.status = FoodPlanStatus::HealingCandidate;
+    plan.expectedHeal = bestExpectedHeal;
+    plan.healingOverTime = bestProfile->healOverTimeSeconds > 0;
+    plan.hasAttackTradeoff =
+        bestProfile->attackPenaltyPercent > 0 ||
+        bestProfile->attackPenaltyWhileCooldown ||
+        bestProfile->hpCostPercent > 0;
+    plan.itemName = bestProfile->name;
+    plan.effect = ConsumableEffectLabel(bestProfile->kind);
+    return plan;
+}
+
+static std::wstring FoodPlanLabel(const FoodPlan& plan) {
+    switch (plan.status) {
+    case FoodPlanStatus::WaitingForPlayerHp:
+        return L"FOOD PLAN ONLY: waiting for confirmed PLAYER HP";
+    case FoodPlanStatus::WaitingForBossHp:
+        return L"FOOD PLAN ONLY: waiting for confirmed BOSS HP";
+    case FoodPlanStatus::PlayerHealthy:
+        return L"FOOD PLAN ONLY: player HP is healthy; save healing items";
+    case FoodPlanStatus::NoFreshReadyFood:
+        return L"FOOD PLAN ONLY: no fresh, stable ready-item candidate";
+    case FoodPlanStatus::HealingCandidate:
+        break;
+    }
+
+    std::wstring label = L"FOOD PLAN ONLY: ";
+    label += plan.itemName;
+    label += L" | player ";
+    label += std::to_wstring(plan.playerHpPercent);
+    label += L"% HP | est. heal ";
+    label += std::to_wstring(plan.expectedHeal);
+    if (plan.healingOverTime) label += L" over time";
+    if (plan.hasAttackTradeoff) label += L" | trade-off";
+    return label;
+}
+
 static const ConsumableState* FindConsumableStateForLine(
     const OcrOverlayLine& line,
     const std::vector<ConsumableState>& states
@@ -3893,6 +4075,8 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
         }
     }
 
+    const FoodPlan foodPlan = BuildFoodPlan(signals, consumableStates);
+
     const PreviewRect preview = GetPreviewRect(hwnd);
     wchar_t info[340]{};
 
@@ -3982,6 +4166,12 @@ static void DrawOcrOverlay(HWND hwnd, HDC hdc) {
             itemInfo, static_cast<int>(wcslen(itemInfo)));
         SetTextColor(hdc, previousColor);
     }
+
+    const std::wstring foodPlanText = FoodPlanLabel(foodPlan);
+    const COLORREF foodPlanColor = SetTextColor(hdc, RGB(110, 225, 190));
+    TextOutW(hdc, preview.left + 8, preview.top + 84,
+        foodPlanText.c_str(), static_cast<int>(foodPlanText.size()));
+    SetTextColor(hdc, foodPlanColor);
 
     if (keybindSnapshot.lastSeen != 0 &&
         GetTickCount64() - keybindSnapshot.lastSeen <= KEYBIND_CACHE_TTL_MS) {
