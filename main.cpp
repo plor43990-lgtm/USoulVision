@@ -784,11 +784,15 @@ static FoodPlan BuildFoodPlan(
     const HudSignal* playerHp = nullptr;
     const HudSignal* bossHp = nullptr;
     const ULONGLONG now = GetTickCount64();
+    constexpr ULONGLONG HUD_HP_FRESH_MS = 6000;
 
-    // Only explicit, repeated HP labels are allowed into the food planner.
+    // Only explicit, repeated, recent HP labels are allowed into the food planner.
+    // A frozen OCR result must never authorize a combat recommendation.
     for (const auto& signal : signals) {
         if (signal.kind != HudSignalKind::Hp ||
             signal.stableFrames < 2 ||
+            signal.lastSeen == 0 ||
+            now - signal.lastSeen > HUD_HP_FRESH_MS ||
             !signal.hasSecondary ||
             signal.primary == 0 ||
             signal.secondary == 0 ||
